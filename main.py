@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 import os
+import json
 import asyncio
 import time
 import re
@@ -21,29 +22,61 @@ from astrbot.api.event import filter, AstrMessageEvent, MessageChain
 from astrbot.api.star import Context, Star
 from astrbot.api import logger
 
-VERSION = "2.7.0"
+VERSION = "2.8.3"
 
 # 提现请求到达服务器 = 整点后多少秒；5.0 = 整点后 5 秒开始发（写死，不读环境变量）
 ARRIVE_AFTER = 5.0
 
-# 数美设备指纹 ID 池（原值 base64，运行时再 encodeURIComponent 一次）
+# 数美设备指纹 ID（提现时作为 verificationId，原值 base64，运行时按 encodeURIComponent 编码一次）
 # 链路：h5app.kuwo.cn/apps/earning-sign/bill.html 的 dealSmDeviceId ->
 #       SMSdk.getDeviceId() -> 数美 POST /deviceprofile/v4 服务端下发 detail.deviceId
 #       -> localStorage["SMDEVICEID"] -> 提现时 verificationId
-# 本池由真实浏览器加载该页面、经数美服务端逐个签发（2026-11-28 21:06），
-# 与真机抓包同为 "B" + base64(46字节) 形态，数美库内有登记，不属于伪造凭证。
-# 每账号一个，避免多账号共用同一设备指纹被关联。
-SM_DEVICE_IDS = {
+#
+# 【当前使用】用户 iPhone 真机抓包里的设备 ID（getWithdraw 原文解码两次后的原值）
+# 来源：真机 H5 提现抓包 verificationId=BbLRMBfv...TSg%253D%253D → 原值 BbLRMBfv...TSg==
+# 形态核对：89 字符、B 开头、== 结尾，与 quote 一次再发参的编码链路一致
+SM_DEVICE_ID_TRUSTED = "BbLRMBfvCP6byMw6jypA21N3lKyJo8oG9nWHAzdOXqoyMuZdRiPHWWlJcxKrLzYF9LtgbCjK2pbFS0CB6vBBTSg=="
+
+# 【备用】2026-11-28 由数美服务端新签发的设备 ID：设备全新、无数美历史，
+# 实测提现仍被判"账号存在风险"（新设备+提现动作 = 高风险），故不作为首选。
+SM_DEVICE_IDS_FRESH = {
     "18870799391": "BAP9oCFgeZOKOEyIQ4f/9uoOtyQ8Qzmyczgzr/EpPCXaNCYvAx6sPUPVs5Oq5YdisHghZ6kRRthkbIGZLKTs1YQ==",
     "15507099836": "Bf+Yj4wLO5UM6kbBKf10ANGkvRnNUItTaFENQQRcRrRLz/o+Cj5VP7OwQwr831G/bfsfNLQLEYeNHmdKac+OAdw==",
     "18170773004": "BISVzOUKC/BRxYsbFKaHlSJ8Y4ynseLva2GHLWVpqRbP4Nih8lrZ62W9M2xRHK5mxWxZm3Bl2s3iVPgDXHgI3Kg==",
     "18679716130": "Bd03JTpRU5tmKV8NgT9sA8HmMGNqfCIDhYdnZ+xUD1kZUXGl7ANZg7zBMLaB6dxRjTh887NjLSc80MZ6lfT36bw==",
     "18970712440": "BbhKghLm0rm0pLCUJBa2TRiE++WZZ03PAxKKSE5Kn0OQdNzvNG7uPdOQNWamMsagBe8rMPVAzqQzoKb/msB9BpA==",
 }
-# 未分配账号的兜底（同样为数美签发的真实设备 ID）
-SM_DEVICE_ID_DEFAULT = "BWeeWXqzu61E3iVcbITbwe7vJEwCIubZrAnMI9drRfy1nh1APCbR2ikhdofP2NcYGPkeg8eeoiHo/trM27sO3mQ=="
-# 真机 2026-11-23 09:00 提现成功时使用的设备 ID（备用，已确认被服务端接受过）
-SM_DEVICE_ID_REAL_DEVICE = "BbLRMBfvCP6byMw6jypA21N3lKyJo8oG9nWHAzdOXqoyMuZdRiPHWWlJcxKrLzYF9LtgbCjK2pbFS0CB6vBBTSg=="
+# 按手机号取数美设备 ID：默认统一用已验证过风控的老设备 ID；
+# 若某账号临时改用 11-28 新签发的设备，把手机号加到下面的集合里即可。
+USE_FRESH_DEVICE_PHONES = set()
+
+# 【推荐】真机实采的设备 ID：插件目录下 sm_device_ids.json，格式 {"18870799391": "Bxxx=="}
+# 优先级最高，改 ID 不用动代码
+SM_DEVICE_MAP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sm_device_ids.json")
+# 用户的会话来源（QQ 的 unified_msg_origin）落盘，插件重启后定时任务依然能推送
+UMO_MAP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "umo_map.json")
+
+
+def _load_sm_device_map():
+    try:
+        import json as _json
+        with open(SM_DEVICE_MAP_FILE, 'r', encoding='utf-8') as f:
+            d = _json.load(f)
+        return {str(k): str(v) for k, v in d.items() if v}
+    except Exception:
+        return {}
+
+
+SM_DEVICE_MAP = _load_sm_device_map()
+
+
+def sm_device_id_for(phone: str) -> str:
+    phone = str(phone)
+    if phone in SM_DEVICE_MAP:
+        return SM_DEVICE_MAP[phone]
+    if phone in USE_FRESH_DEVICE_PHONES:
+        return SM_DEVICE_IDS_FRESH.get(phone) or SM_DEVICE_ID_TRUSTED
+    return SM_DEVICE_ID_TRUSTED
 
 # ======================================================================
 # 1. 加密常量
@@ -293,6 +326,70 @@ def send_code_once(loginUid, loginSid, appUid, encrypted_phone, quota_id='60004'
 
 FREQUENT_ERROR_KEYWORD = "频繁"
 
+# ---------------------------- 短信自动取码 ----------------------------
+def fetch_sms_code(api_tpl: str, phone: str, json_key: str = 'code', since: float = 0):
+    """从短信中转服务取最新验证码：SMS_API 形如 http://127.0.0.1:8899/sms?phone={phone}
+    since：只要这个时间点之后收到的码（防止拿到上一场的旧码去配本场的 verificationId）"""
+    if not api_tpl:
+        return None
+    url = api_tpl.replace('{phone}', str(phone))
+    if since:
+        url += ('&' if '?' in url else '?') + f'since={int(since)}'
+    try:
+        resp = requests.get(url, timeout=6, verify=False)
+        text = resp.text or ''
+    except Exception as e:
+        logger.warning(f"⚠️ SMS_API 取码失败({phone}): {e}")
+        return None
+
+    key = (json_key or 'code').strip().lower()
+    try:
+        payload = resp.json()
+    except Exception:
+        payload = None
+    # 服务端标注 matched=last 说明是按"最新一条"兜底的，多账号时会串号，不能拿来配 vid
+    if isinstance(payload, dict) and payload.get('matched') == 'last' and phone:
+        logger.warning(f"⚠️ SMS_API 只找到最近一条（非 {phone} 的），已丢弃，避免串号")
+        return None
+
+    def _dig(obj):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                sv = str(v).strip()
+                if str(k).lower() == key and sv.isdigit() and len(sv) >= 4:
+                    return sv
+            for v in obj.values():
+                got = _dig(v)
+                if got:
+                    return got
+        elif isinstance(obj, list):
+            for v in obj:
+                got = _dig(v)
+                if got:
+                    return got
+        return None
+
+    code = None
+    try:
+        code = _dig(payload if payload is not None else resp.json())
+    except Exception:
+        pass
+    if not code:
+        nums = re.findall(r'(?<!\d)(\d{6})(?!\d)', text)
+        code = nums[-1] if nums else None
+    return code
+
+
+def poll_sms_code(api_tpl: str, phone: str, json_key: str = 'code', timeout: float = 60, interval: float = 2.0, since: float = 0):
+    """轮询等短信到达，最多 timeout 秒"""
+    deadline = time.time() + max(0, timeout)
+    while time.time() < deadline:
+        c = fetch_sms_code(api_tpl, phone, json_key, since=since)
+        if c:
+            return c
+        time.sleep(interval)
+    return None
+
 def withdraw_confirm_once(session, phone, loginUid, loginSid, appUid, encrypted_phone, code, kwtxid, verification_id, q36, seq=1, max_extra_retries=3, retry_delay_ms=4000):
     url = 'https://integralapi.kuwo.cn/api/v1/online/sign/v1/getWithdraw'
     params = {'encry': '', 'type': '', 'quotaId': kwtxid, 'loginUid': loginUid, 'loginSid': loginSid,
@@ -319,6 +416,10 @@ def withdraw_confirm_once(session, phone, loginUid, loginSid, appUid, encrypted_
             last_combined = combined
             tag = "(第1次请求)" if attempt == 1 else f"(重试第{attempt-1}次)"
             log_lines.append(f"[{time.strftime('%H:%M:%S.%f')[:-3]}] 📱{phone} #{seq} {tag} | 发出 {time.strftime('%H:%M:%S.%f', time.localtime(start))[:-3]} | {resp.status_code} | {elapsed_ms:.1f}ms | {combined[:200]}")
+            # 数美风控回显：anti-type/anti-result 直接反映设备是否被放行（真机成功时为 shumei/PASS）
+            _anti = {k: v for k, v in resp.headers.items() if k.lower().startswith('anti-')}
+            if _anti:
+                log_lines.append(f"🛡️ {phone} 风控头: {_anti}")
             if FREQUENT_ERROR_KEYWORD in combined and attempt <= max_extra_retries:
                 log_lines.append(f"⚠️ {phone} 遭遇频繁错误，{retry_delay_ms}ms 后重试...")
                 time.sleep(retry_delay_ms / 1000.0)
@@ -346,7 +447,7 @@ class KuwoPlugin(Star):
         self.default_auth_limit = self.config.get('default_auth_limit', 3)
         self.verification_cron = self.config.get('verification_cron', "15 57 8,12,16,19 * * *")
         self.default_withdraw_cron = self.config.get('default_withdraw_cron', "0 0 0,9,13,17,20 * * *")
-        self.verification_id = self.config.get('verification_id', "BVB5cctRxT%252FifPHwGzM9q2c%252BG53szUY8iDipOhkIAb%252FmSy64bK1Od%252FTftF%252F1NrBdTYm7hqnmCc3go8IWpPs80nQ%253D%253D")
+        self.verification_id = self.config.get('verification_id', "BbLRMBfvCP6byMw6jypA21N3lKyJo8oG9nWHAzdOXqoyMuZdRiPHWWlJcxKrLzYF9LtgbCjK2pbFS0CB6vBBTSg%253D%253D")
         self.q36 = self.config.get('q36', "a9441d902f38da7d2d25bf1f10001a319907")
         self.kwtxid = self.config.get('kwtxid', "30002")
         self.timeout = self.config.get('timeout', 300)
@@ -356,6 +457,18 @@ class KuwoPlugin(Star):
         # 若历史配置里被写成 30002，视为旧同步值，回落到 60004
         _qi = str(self.config.get('quota_id') or '').strip()
         self.quota_id = _qi if (_qi and _qi != '30002') else '60004'
+        # 短信自动取码（配了就不用再手动输入验证码）；插件配置没填时读环境变量 SMS_API
+        self.sms_api = str(self.config.get('sms_api') or os.getenv('SMS_API') or '').strip()
+        self.sms_json_key = str(self.config.get('sms_json_key') or os.getenv('SMS_JSON_KEY') or 'code').strip() or 'code'
+        try:
+            self.sms_wait = float(self.config.get('sms_wait') or os.getenv('SMS_WAIT') or 60)
+        except Exception:
+            self.sms_wait = 60.0
+        # 手动提交的验证码本地保留多久（秒）：真实有效期由服务端判，本地放宽，避免整点前就过期
+        try:
+            self.code_ttl = float(self.config.get('code_ttl') or os.getenv('CODE_TTL') or 900)
+        except Exception:
+            self.code_ttl = 900.0
         self.admin_qq = self.config.get('admin_qq', [])
         # 触发→真正发出提现请求的实测开销（秒）：每场独立实测，不和上一场混合
         self._send_overhead = 0.0
@@ -364,6 +477,14 @@ class KuwoPlugin(Star):
         self._today_withdrawn = {}
 
         self.states = {}
+        # 会话来源持久化（重启后定时推送不丢）
+        try:
+            with open(UMO_MAP_FILE, 'r', encoding='utf-8') as _f:
+                self._umo_map = json.load(_f)
+            if not isinstance(self._umo_map, dict):
+                self._umo_map = {}
+        except Exception:
+            self._umo_map = {}
         self.TIMEOUT = self.timeout
         self.timeout_tasks = {}
         self.scheduler_task = None
@@ -503,6 +624,17 @@ class KuwoPlugin(Star):
         state = self._get_state(user_id)
         state.update(kwargs)
         state['last_active'] = time.time()
+        # 记住会话来源并落盘：插件重启后定时任务仍能把消息推回 QQ
+        _umo = kwargs.get('umo')
+        if _umo and self._umo_map.get(user_id) != _umo:
+            self._umo_map[user_id] = _umo
+            try:
+                _tmp = UMO_MAP_FILE + '.tmp'
+                with open(_tmp, 'w', encoding='utf-8') as _f:
+                    json.dump(self._umo_map, _f, ensure_ascii=False)
+                os.replace(_tmp, UMO_MAP_FILE)
+            except Exception as _e:
+                logger.warning(f"保存会话映射失败: {_e}")
 
     def _clear_state(self, user_id: str):
         self.states.pop(user_id, None)
@@ -601,23 +733,32 @@ class KuwoPlugin(Star):
         return "\n".join(lines)
 
     def _send_code_for_phone_sync(self, phone: str, password: str, check_today: bool = False) -> tuple:
+        """发码；配了 SMS_API 就把短信码一起取回来。返回 (phone, msg, ok, code)"""
         try:
             login = login_kuwo(phone, password)
             if not login:
-                return (phone, "登录失败", False)
+                return (phone, "登录失败", False, None)
             uid, sid, appuid, _ = login
             if check_today and check_withdraw_today(uid, sid, self._get_effective_today_str()):
-                return (phone, "今日已提现，跳过", False)
+                return (phone, "今日已提现，跳过", False, None)
             # 发码不带 verificationId（与真机抓包一致）；quotaId 用发码档位 quota_id（60004 盲盒档），
             # 不跟提现档位 kwtxid(30002) 绑定
+            _t0 = time.time()
             success, msg, vid = send_code_once(uid, sid, appuid, encrypt_phone(phone), self.quota_id, '')
-            if success:
-                if vid:
-                    self._verification_id_mem[phone] = {"vid": vid, "expire": time.time() + 600}
-                    msg = f"{msg} (vid:{vid[:10]}...)"
-            return (phone, msg, success)
+            if success and vid:
+                self._verification_id_mem[phone] = {"vid": vid, "expire": time.time() + 600}
+                msg = f"{msg} (vid:{vid[:10]}...)"
+            code = None
+            if success and self.sms_api:
+                # 只认这次发码之后收到的短信，避免把上一场的旧码配给本场 vid
+                code = poll_sms_code(self.sms_api, phone, self.sms_json_key, self.sms_wait, 2.0, since=_t0)
+                if code:
+                    msg = f"{msg} | 自动取码 {code[:2]}****"
+                else:
+                    msg = f"{msg} | 等了 {self.sms_wait:.0f}s 没取到短信码"
+            return (phone, msg, success, code)
         except Exception as e:
-            return (phone, f"异常: {e}", False)
+            return (phone, f"异常: {e}", False, None)
 
     def _parse_phone_selection(self, text: str, accounts: list) -> tuple:
         if text == "all":
@@ -634,18 +775,39 @@ class KuwoPlugin(Star):
             return None, "❌ 输入格式错误，请输入数字序号（用逗号分隔）或 all"
         return phones, None
 
-    async def _send_codes_concurrently(self, phones: list, account_map: dict, check_today: bool = False) -> list:
+    async def _send_codes_concurrently(self, phones: list, account_map: dict, check_today: bool = False,
+                                       user_id: str = None) -> list:
         task_phones = [p for p in phones if p in account_map]
         missing = [p for p in phones if p not in account_map]
         result_by_phone = {}
+        auto_phones = []
         if task_phones:
             task_results = await asyncio.gather(*[
                 asyncio.to_thread(self._send_code_for_phone_sync, p, account_map[p], check_today) for p in task_phones
             ])
-            for p, m, ok in task_results:
+            for item in task_results:
+                item = tuple(item) if isinstance(item, (tuple, list)) else (None,)
+                p = item[0] if len(item) > 0 else None
+                m = item[1] if len(item) > 1 else ""
+                ok = item[2] if len(item) > 2 else False
+                code = item[3] if len(item) > 3 else None
+                if p is None:
+                    continue
                 result_by_phone[p] = f"{'✅' if ok else '❌'} {p}: {m}"
+                if ok and code and user_id:
+                    self._code_cache_mem.setdefault(user_id, {})[p] = {
+                        "code": code, "expire": time.time() + self.code_ttl, "ts": time.time()}
+                    auto_phones.append(p)
         for p in missing:
             result_by_phone[p] = f"❌ {p}: 未找到密码"
+        # 自动取到码的账号，顺手预登录，整点直接命中缓存
+        if user_id:
+            for p in auto_phones:
+                try:
+                    task = asyncio.create_task(self._pre_login(user_id, p))
+                    self._pre_login_tasks[(user_id, p)] = task
+                except Exception:
+                    pass
         return [result_by_phone[p] for p in phones if p in result_by_phone]
 
     # ---------- 命令入口 ----------
@@ -953,7 +1115,7 @@ class KuwoPlugin(Star):
             yield event.plain_result(self._verify_menu())
             return
         account_map = {acc["phone"]: acc["password"] for acc in accounts}
-        ordered = await self._send_codes_concurrently(phones_to_send, account_map, check_today=False)
+        ordered = await self._send_codes_concurrently(phones_to_send, account_map, check_today=False, user_id=user_id)
         yield event.plain_result("📨 验证码发送结果：\n" + "\n".join(ordered))
         self._update_state(user_id, menu='main', step=None)
         self._schedule_timeout(user_id)
@@ -992,6 +1154,45 @@ class KuwoPlugin(Star):
         yield event.plain_result(f"已选择账号 {phone}，请输入验证码（发送 q 取消）：")
 
     # ---------- 验证码输入 ----------
+    @staticmethod
+    def _mask_phone(p: str) -> str:
+        p = str(p or '')
+        return p[:3] + '****' + p[-4:] if len(p) >= 7 else p
+
+    def _account_index_text(self, accounts: list) -> str:
+        """账号序号清单（序号即「序号#验证码」里用的号，按账号列表原顺序）"""
+        lines = []
+        for i, a in enumerate(accounts, 1):
+            lines.append(f"{i}. {self._mask_phone(a.get('phone'))}")
+        return " / ".join(lines)
+
+    def _parse_code_batch(self, text: str, accounts: list):
+        """解析多账号批量提交：18870799391#123456 & 1#654321（也认换行/逗号/空格分隔）
+        返回 ([(phone, code)], [看不懂的片段])"""
+        parts = [p for p in re.split(r'[&\n\r,，;；\s]+', str(text or '').strip()) if p]
+        pairs, errors = [], []
+        for part in parts:
+            if '#' not in part:
+                errors.append(part)
+                continue
+            key, code = part.split('#', 1)
+            key, code = key.strip(), code.strip()
+            if not re.fullmatch(r'\d{4,8}', code):
+                errors.append(part)
+                continue
+            phone = ''
+            if re.fullmatch(r'1\d{10}', key):
+                phone = key
+            elif key.isdigit():
+                idx = int(key) - 1
+                if 0 <= idx < len(accounts):
+                    phone = accounts[idx]['phone']
+            if not phone:
+                errors.append(part)
+                continue
+            pairs.append((phone, code))
+        return pairs, errors
+
     @filter.regex(r'^.+$')
     async def handle_code_input(self, event: AstrMessageEvent):
         if getattr(event, '_code_phone_processed', False):
@@ -999,7 +1200,67 @@ class KuwoPlugin(Star):
         user_id = event.get_sender_id()
         state = self._get_state(user_id)
         if state.get('step') != 'waiting_code_input':
-            return
+            # 机器人发完码后，用户很可能直接甩一个 6 位码过来：自动配对到刚发码的账号
+            _txt = event.message_str.strip()
+            if state.get('step') is not None or state.get('menu') not in (None, 'main'):
+                return
+            # 多账号批量提交：18870799391#123456 & 1#654321
+            if '#' in _txt and re.search(r'\d\s*#\s*\d', _txt):
+                _ud = await self._load_data(user_id)
+                _accs = [a for a in _ud.get('accounts', []) if a.get('phone')]
+                _pairs, _errs = self._parse_code_batch(_txt, _accs)
+                if not _pairs:
+                    yield event.plain_result(
+                        "❌ 没解析出验证码。多账号格式：手机号#验证码，或 序号#验证码，多个用 & 连接\n"
+                        + (f"你的账号：{self._account_index_text(_accs)}" if _accs else "当前没有绑定账号"))
+                    return
+                _lines = []
+                for _ph, _cd in _pairs:
+                    self._code_cache_mem.setdefault(user_id, {})[_ph] = {
+                        "code": _cd, "expire": time.time() + self.code_ttl, "ts": time.time()}
+                    _t = asyncio.create_task(self._pre_login(user_id, _ph))
+                    self._pre_login_tasks[(user_id, _ph)] = _t
+                    _v = self._verification_id_mem.get(_ph) or {}
+                    if _v.get('vid') and time.time() <= _v.get('expire', 0):
+                        _lines.append(f"✅ {_ph}：{_cd}（verificationId 已配对）")
+                    else:
+                        _lines.append(f"⚠️ {_ph}：{_cd}（本号最近没通过机器人发码，缺本场 vid，整点大概率校验失败）")
+                if _errs:
+                    _lines.append(f"⚠️ 有 {len(_errs)} 段没看懂，已忽略：{('，'.join(_errs))[:80]}")
+                _lines.append("👉 提交完就可以等整点，各号独立并发提现")
+                self._update_state(user_id, menu='main', step=None, umo=event.unified_msg_origin)
+                yield event.plain_result("\n".join(_lines))
+                return
+            if not re.fullmatch(r'\d{4,8}', _txt):
+                return
+            _now = time.time()
+            _pend = [(p, (v.get('ts') or 0)) for p, v in self._verification_id_mem.items()
+                     if v.get('expire', 0) > _now]
+            _pend.sort(key=lambda x: x[1], reverse=True)
+            _target = _pend[0][0] if len(_pend) == 1 else ''
+            if not _target and not _pend:
+                try:
+                    _ud = await self._load_data(user_id)
+                    _accs = [a for a in _ud.get('accounts', []) if a.get('phone')]
+                    if len(_accs) == 1:
+                        _target = _accs[0]['phone']
+                except Exception:
+                    pass
+            if not _target:
+                if len(_pend) > 1:
+                    try:
+                        _ud = await self._load_data(user_id)
+                        _accs = [a for a in _ud.get('accounts', []) if a.get('phone')]
+                        _legend = self._account_index_text(_accs)
+                    except Exception:
+                        _legend = ''
+                    yield event.plain_result(
+                        "🤔 多个账号刚发过码，一条裸码分不清给谁。按序号提交，一次可发多个：\n"
+                        "格式：序号#验证码，多个用 & 连接（如 1#123456&2#654321）\n"
+                        + (f"你的账号：{_legend}" if _legend else "发「3」进菜单也能逐个提交"))
+                return
+            self._update_state(user_id, step='waiting_code_input',
+                               tmp_data={'phone': _target}, umo=event.unified_msg_origin)
         text = event.message_str.strip()
         if text == "0":
             self._update_state(user_id, menu='main', step=None)
@@ -1021,10 +1282,17 @@ class KuwoPlugin(Star):
             return
         if user_id not in self._code_cache_mem:
             self._code_cache_mem[user_id] = {}
-        self._code_cache_mem[user_id][phone] = {"code": text, "expire": time.time() + 300}
+        self._code_cache_mem[user_id][phone] = {"code": text, "expire": time.time() + self.code_ttl, "ts": time.time()}
         task = asyncio.create_task(self._pre_login(user_id, phone))
         self._pre_login_tasks[(user_id, phone)] = task
-        yield event.plain_result(f"✅ 验证码 {text} 已缓存（5分钟有效）")
+
+        # 关键校验：这个码必须来自"机器人本场发码"，否则没有配套 verificationId，整点必报验证码校验失败
+        _v = self._verification_id_mem.get(phone) or {}
+        if _v.get("vid") and time.time() <= _v.get("expire", 0):
+            _vid_txt = f"verificationId 已配对（{str(_v['vid'])[:10]}…）"
+        else:
+            _vid_txt = "⚠️ 本号最近没有通过机器人发码，缺本场 verificationId，整点大概率报「验证码校验失败」→ 先在菜单「2️⃣ 获取验证码」发一次码再提交"
+        yield event.plain_result(f"✅ 验证码 {text} 已缓存（{int(self.code_ttl)}秒有效）\n{_vid_txt}")
         self._update_state(user_id, menu='main', step=None)
         self._schedule_timeout(user_id)
         yield event.plain_result(await self._get_main_menu_text(user_id))
@@ -1277,13 +1545,14 @@ class KuwoPlugin(Star):
             # 不是发码返回的凭证；按手机号取本机设备 ID，再按页面 JS 的
             # encodeURIComponent 编码一次（requests 发参会再编码一次，最终形如 %253D%253D）
             _vid_info = self._verification_id_mem.get(phone)
-            _raw_smid = SM_DEVICE_IDS.get(phone) or SM_DEVICE_ID_DEFAULT
+            _raw_smid = sm_device_id_for(phone)
+            _code_age = int(time.time() - code_info.get("ts", time.time())) if code_info else 0
             if _vid_info and time.time() <= _vid_info.get("expire", 0) and _vid_info.get("vid"):
                 _verification_id = quote(str(_vid_info["vid"]), safe='')
-                logger.info(f"🔑 {phone} 使用本场发码 verificationId: {_verification_id[:12]}...")
+                logger.info(f"🔑 {phone} 使用本场发码 verificationId: {_verification_id[:12]}... | 码龄 {_code_age}s")
             else:
                 _verification_id = quote(_raw_smid, safe='')
-                logger.info(f"🔑 {phone} 使用数美设备 ID 作为 verificationId: {_verification_id[:12]}... (设备尾号 {_raw_smid[-8:]})")
+                logger.warning(f"⚠️ {phone} 没有本场发码 verificationId，退回设备 ID（码龄 {_code_age}s，这类请求最容易被判「验证码校验失败」）: {_verification_id[:12]}...")
             log_lines, final_msg, is_success = await asyncio.to_thread(
                 withdraw_confirm_once, session, phone, uid, sid, appuid, encrypt_phone(phone), code_info["code"],
                 self.kwtxid, _verification_id, self.q36, 1, self.max_retries, self.retry_delay_ms)
@@ -1366,7 +1635,7 @@ class KuwoPlugin(Star):
             result = await self._process_withdraw(user_id, None, trigger_ts=_job_start)
             await self._save_data(user_id, user_data)
             state = self._get_state(user_id)
-            umo = state.get('umo')
+            umo = state.get('umo') or self._umo_map.get(user_id)
             if umo:
                 try:
                     await self.context.send_message(umo, MessageChain().message(f"⏰ 整点提现完成\n{result}"))
@@ -1410,8 +1679,15 @@ class KuwoPlugin(Star):
                     seen.add(acc['phone'])
                     unique_accounts.append(acc)
             account_map = {a['phone']: a['password'] for a in unique_accounts}
-            ordered = await self._send_codes_concurrently([a['phone'] for a in unique_accounts], account_map, check_today=True)
+            ordered = await self._send_codes_concurrently([a['phone'] for a in unique_accounts], account_map, check_today=True, user_id=user_id)
             result_msg = ("🔹 手动执行结果：\n" if is_manual else "⏰ 定时获取验证码完成\n") + "\n".join(ordered)
+            if not self.sms_api:
+                result_msg += ("\n👉 收到短信后直接把这个 6 位码回复给我（或发「3」进菜单选账号提交）；"
+                               "必须用这次机器人发的码，别用在酷我 App 里另外发的码（verificationId 对不上）")
+                _legend = self._account_index_text(unique_accounts)
+                if _legend:
+                    result_msg += (f"\n账号序号：{_legend}\n多账号：序号#验证码，多个用 & 连接"
+                                   "（如 1#123456&2#654321），也可用 手机号#验证码")
             logger.info(result_msg)
             await self._send_result(user_id, result_msg)
         except Exception as e:
@@ -1419,7 +1695,7 @@ class KuwoPlugin(Star):
             await self._send_result(user_id, f"❌ 执行定时任务失败: {e}")
 
     async def _send_result(self, user_id: str, message: str):
-        umo = self._get_state(user_id).get('umo')
+        umo = self._get_state(user_id).get('umo') or self._umo_map.get(user_id)
         if umo:
             try:
                 await self.context.send_message(umo, MessageChain().message(message))
@@ -1550,7 +1826,78 @@ class KuwoPlugin(Star):
                 logger.warning(f"⚠️ 提现预登录异常 {phone}: {e}")
 
         await asyncio.gather(*[_login_one(acc) for acc in target_accounts])
+        # 兜底：配了 SMS_API 但本地没码（定时任务漏了/短信来晚了）→ 整点前再补取一次
+        if self.sms_api:
+            mem_codes = self._code_cache_mem.setdefault(user_id, {})
+            for acc in target_accounts:
+                phone = acc["phone"]
+                cur = mem_codes.get(phone)
+                if cur and time.time() <= cur.get("expire", 0):
+                    continue
+                vid = self._verification_id_mem.get(phone)
+                if not vid or time.time() > vid.get("expire", 0):
+                    continue
+                try:
+                    c = await asyncio.to_thread(fetch_sms_code, self.sms_api, phone, self.sms_json_key)
+                except Exception:
+                    c = None
+                if c:
+                    mem_codes[phone] = {"code": c, "expire": time.time() + self.code_ttl, "ts": time.time()}
+                    logger.info(f"📩 {phone} 整点前兜底取码 {c[:2]}****")
+                else:
+                    logger.warning(f"⚠️ {phone} 整点前兜底取码仍然为空")
         logger.info(f"✅ 用户 {user_id} 提现预登录完成（{len(target_accounts)} 个账号）")
+
+    # ---------- 整点前自动发码（配了 SMS_API 时）----------
+    async def _auto_send_codes_before_withdraw(self, user_id: str, user_data: dict):
+        try:
+            accounts = user_data.get('accounts', [])
+            auth_limit = user_data.get('auth_limit', 0)
+            if auth_limit == 0 or not accounts:
+                return
+            target = accounts[:auth_limit] if auth_limit != -1 else accounts
+            # 3 分钟内已经发过码（比如"定时获取验证码"任务刚跑过）就不要再发一次，避免两套 vid/码打架
+            _now = time.time()
+            if any((self._verification_id_mem.get(a["phone"]) or {}).get("expire", 0) - _now > 420 for a in target):
+                logger.info(f"📨 用户 {user_id} 近期已发过码，跳过自动发码")
+                return
+            # 自己的"定时获取验证码"任务本来就会在整点前发码 → 不再重复发，防止两套 vid 打架
+            _job = user_data.get('scheduled_job') or {}
+            if _job.get('enabled') and _job.get('cron'):
+                try:
+                    _nowdt = datetime.now()
+                    _nrun = self._get_next_match_time(_job['cron'], _nowdt)
+                    _hour = _nowdt.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+                    if _nowdt < _nrun < _hour:
+                        logger.info(f"📨 验证码定时任务 {_nrun.strftime('%H:%M:%S')} 会发码，跳过整点前重复发码")
+                        return
+                except Exception:
+                    pass
+            mem = self._code_cache_mem.setdefault(user_id, {})
+            todo = []
+            for acc in target:
+                cur = mem.get(acc["phone"])
+                if cur and time.time() <= cur.get("expire", 0):
+                    continue
+                todo.append(acc)
+            if not todo:
+                logger.info(f"📨 整点前发码跳过：用户 {user_id} 已有有效验证码")
+                return
+            account_map = {a["phone"]: a["password"] for a in todo}
+            logger.info(f"📨 整点前自动发码：用户 {user_id}，{len(todo)} 个账号")
+            ordered = await self._send_codes_concurrently(
+                [a["phone"] for a in todo], account_map, check_today=True, user_id=user_id)
+            logger.info("📨 整点前发码结果：\n" + "\n".join(ordered))
+            push = ("⏰ 整点前提早发码完成（马上到提现时间）\n" + "\n".join(ordered)
+                    + "\n👉 立刻把短信里的 6 位码回复给我（菜单「3️⃣ 提交验证码」也行），"
+                      "必须用这次发的码，别用 App 里另发的码")
+            _legend = self._account_index_text([a for a in accounts if a.get("phone")])
+            if _legend:
+                push += (f"\n账号序号：{_legend}\n多账号：序号#验证码，多个用 & 连接"
+                         "（如 1#123456&2#654321），也可用 手机号#验证码")
+            await self._send_result(user_id, push)
+        except Exception as e:
+            logger.error(f"整点前自动发码失败: {e}")
 
     # ---------- 调度器 ----------
     def _get_next_match_time(self, cron_expr: str, from_dt: datetime):
@@ -1640,6 +1987,13 @@ class KuwoPlugin(Star):
                 next_time, next_uid, next_typ, next_udata = events[0]
                 _now_for_next = now_srv
                 delay = (next_time - _now_for_next).total_seconds()
+                # 整点前约 3 分钟自动发码：配了 SMS_API 就自动取码；没配就把码推给用户手动提交
+                if next_typ == 'withdraw' and 120 <= delay <= 200:
+                    _precode_ident = (next_uid, 'precode', int(next_time.timestamp()))
+                    if _precode_ident not in self._fired_marks:
+                        self._fired_marks.add(_precode_ident)
+                        logger.info(f"📨 距整点 {delay:.0f}s，自动发码：用户 {next_uid}")
+                        asyncio.create_task(self._auto_send_codes_before_withdraw(next_uid, next_udata))
                 if delay > 30:
                     await asyncio.sleep(30)
                     continue
@@ -2097,7 +2451,7 @@ class KuwoPlugin(Star):
                 if auth_limit == 0:
                     continue
                 for acc in (accounts[:auth_limit] if auth_limit != -1 else accounts):
-                    all_phones.append({"phone": acc['phone'], "password": acc['password']})
+                    all_phones.append({"phone": acc['phone'], "password": acc['password'], "uid": uid})
             if not all_phones:
                 yield event.plain_result("❌ 没有可发送验证码的账号（所有用户授权次数均为0或无账号）。")
                 self._update_state(user_id, menu='admin', step=None)
@@ -2107,8 +2461,19 @@ class KuwoPlugin(Star):
                 asyncio.to_thread(self._send_code_for_phone_sync, p["phone"], p["password"], False)
                 for p in all_phones
             ])
-            results = [f"{'✅' if ok else '❌'} {p}: {m}" for p, m, ok in task_results]
-            total_success = sum(1 for _, _, ok in task_results if ok)
+            results = []
+            total_success = 0
+            for item in task_results:
+                _it = (tuple(item) + (None, None, None))[:4]
+                p, m, ok, code = _it
+                results.append(f"{'✅' if ok else '❌'} {p}: {m}")
+                if ok:
+                    total_success += 1
+                if ok and code:
+                    owner = next((x.get('uid') for x in all_phones if x['phone'] == p), None)
+                    if owner:
+                        self._code_cache_mem.setdefault(owner, {})[p] = {
+                            "code": code, "expire": time.time() + self.code_ttl, "ts": time.time()}
             result_msg = f"📨 全部验证码发送完成\n✅ 成功: {total_success}\n❌ 失败: {len(task_results) - total_success}\n详情：\n" + "\n".join(results)
             yield event.plain_result(result_msg)
             self._update_state(user_id, menu='admin', step=None)
@@ -2176,7 +2541,7 @@ class KuwoPlugin(Star):
             yield event.plain_result(self._admin_menu())
             return
         account_map = {acc["phone"]: acc["password"] for acc in accounts}
-        ordered = await self._send_codes_concurrently(phones_to_send, account_map, check_today=False)
+        ordered = await self._send_codes_concurrently(phones_to_send, account_map, check_today=False, user_id=target_uid)
         yield event.plain_result("📨 验证码发送结果：\n" + "\n".join(ordered))
         self._update_state(user_id, menu='admin', step=None)
         self._schedule_timeout(user_id)
@@ -2350,3 +2715,8 @@ class KuwoPlugin(Star):
             except asyncio.CancelledError:
                 pass
         logger.info("✅ 定时调度器已停止")
+
+
+
+
+
