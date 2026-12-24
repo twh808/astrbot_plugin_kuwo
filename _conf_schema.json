@@ -8,26 +8,68 @@
     "default_verification_cron": {
         "description": "默认定时获取验证码的cron表达式",
         "type": "string",
-        "default": "12 55 8,12,16,19 * * *",
-        "hint": "用户未自定义时使用，格式：秒 分 时 日 月 周"
+        "default": "20 58 8,12,16,19 * * *",
+        "hint": "整点前约100秒发码（验证码5分钟有效），格式：秒 分 时 日 月 周"
+    },
+    "default_withdraw_cron": {
+        "description": "默认整点提现的cron表达式",
+        "type": "string",
+        "default": "0 0 0,9,13,17,20 * * *",
+        "hint": "每天 0:00、9:00、13:00、17:00、20:00 自动提现，格式：秒 分 时 日 月 周"
     },
     "verification_id": {
-        "description": "验证会话ID (verificationId)",
+        "description": "数美设备ID (verificationId，原始值)",
         "type": "string",
-        "default": "BVB5cctRxT%252FifPHwGzM9q2c%252BG53szUY8iDipOhkIAb%252FmSy64bK1Od%252FTftF%252F1NrBdTYm7hqnmCc3go8IWpPs80nQ%253D%253D",
-        "hint": "提现接口所需"
+        "default": "BVB5cctRxT/ifPHwGzM9q2c+G53szUY8iDipOhkIAb/mSy64bK1Od/TftF/1NrBdTYm7hqnmCc3go8IWpPs80nQ==",
+        "hint": "可直接填原始 base64 值；旧配置里被 URL 编码多次的写法会自动还原，留空用内置已验证设备ID"
     },
     "q36": {
         "description": "设备指纹 (q36)",
         "type": "string",
         "default": "a9441d902f38da7d2d25bf1f10001a319907",
-        "hint": "提现接口所需"
+        "hint": "发码与提现接口共用"
     },
     "kwtxid": {
-        "description": "配额ID (kwtxid)",
+        "description": "提现档位配额ID",
         "type": "string",
         "default": "30002",
-        "hint": "提现接口所需"
+        "hint": "30002=2元档；默认与发码档位一致"
+    },
+    "quota_id": {
+        "description": "发码配额ID",
+        "type": "string",
+        "default": "30002",
+        "hint": "必须与提现档位 kwtxid 一致（30002=2元档）；旧配置的 60004 会自动迁回 30002"
+    },
+    "send_type": {
+        "description": "发码 type 参数",
+        "type": "string",
+        "default": "tixian",
+        "hint": "普通提现档位用 tixian（不是 blindBox）"
+    },
+    "retry_on_expired": {
+        "description": "验证码提示过期/失效时用同码原样重试",
+        "type": "bool",
+        "default": false,
+        "hint": "不重发码、不重新登录，只用同一会话同一份参数再试"
+    },
+    "hedge": {
+        "description": "整点并发/对冲请求数（每个账号）",
+        "type": "int",
+        "default": 1,
+        "hint": "1=单发；网络抖动大可设 2~3，各请求错峰 hedge_gap 秒"
+    },
+    "hedge_gap": {
+        "description": "对冲请求错峰间隔（秒）",
+        "type": "float",
+        "default": 0.05,
+        "hint": "仅 hedge>1 时生效"
+    },
+    "warm_before": {
+        "description": "触发前预热连接提前量（秒）",
+        "type": "float",
+        "default": 1.5,
+        "hint": "用 withdrawDetails 只读接口提前握手建长连接"
     },
     "timeout": {
         "description": "交互超时时间（秒）",
@@ -39,7 +81,7 @@
         "description": "提现最大重试次数",
         "type": "int",
         "default": 3,
-        "hint": "遇到'频繁'错误时重试"
+        "hint": "遇到'频繁'错误（或开启 retry_on_expired 后的过期）时重试"
     },
     "retry_delay_ms": {
         "description": "提现重试延迟（毫秒）",
@@ -47,11 +89,47 @@
         "default": 4000,
         "hint": "重试间隔"
     },
-    "quota_id": {
-        "description": "验证码配额ID",
+    "code_ttl": {
+        "description": "本地验证码缓存有效秒数",
+        "type": "int",
+        "default": 300,
+        "hint": "服务端验证码约5分钟有效，默认300秒"
+    },
+    "sms_api": {
+        "description": "短信自动取码接口（可选）",
         "type": "string",
-        "default": "60004",
-        "hint": "发送验证码时使用的配额ID"
+        "default": "",
+        "hint": "支持 {phone} 占位符，返回 JSON；留空则用 adb 或手动回复验证码"
+    },
+    "sms_json_key": {
+        "description": "短信JSON里验证码字段名",
+        "type": "string",
+        "default": "code",
+        "hint": "默认读取 code 字段"
+    },
+    "sms_wait": {
+        "description": "等待短信验证码秒数",
+        "type": "int",
+        "default": 60,
+        "hint": "发码后轮询该接口的最长时间"
+    },
+    "adb_read": {
+        "description": "通过 adb 读取手机短信验证码",
+        "type": "bool",
+        "default": false,
+        "hint": "未配 sms_api 时生效；仅建议只绑定一个账号时开启"
+    },
+    "adb_path": {
+        "description": "adb.exe 路径（可留空自动查找）",
+        "type": "string",
+        "default": "",
+        "hint": "自动查找 PATH、%LOCALAPPDATA%\\Android\\Sdk、%USERPROFILE%\\platform-tools、C:/D: platform-tools"
+    },
+    "adb_wait": {
+        "description": "adb 等验证码秒数",
+        "type": "int",
+        "default": 60,
+        "hint": "adb 轮询短信/通知/logcat 的最长时间"
     },
     "admin_qq": {
         "description": "管理员QQ号列表（允许使用管理面板的账号）",

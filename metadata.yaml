@@ -1,21 +1,24 @@
 name: astrbot_plugin_kuwo
 display_name: 酷我音乐管理
-version: "2.7.0"
-desc: 酷我音乐账号绑定、验证码、提现（纯数字交互，稳定版）
-short_desc: 酷我音乐管理（纯数字版）
-author: YourName
-repo: https://github.com/YourName/astrbot_plugin_kuwo
+version: "3.0.0"
+desc: 酷我音乐账号绑定、验证码、提现（同一会话发码→确认 / 整点快发 / 数美设备ID）
+short_desc: 酷我音乐管理（同会话验证码+整点快发）
+author: twh808
+repo: https://github.com/twh808/astrbot_plugin_kuwo
 astrbot_version: ">=4.0.0"
 config:
   - name: default_auth_limit
     type: int
     default: 3
-  - name: verification_cron
+  - name: default_verification_cron
     type: string
-    default: "12 55 8,12,16,19 * * *"
+    default: "20 58 8,12,16,19 * * *"
+  - name: default_withdraw_cron
+    type: string
+    default: "0 0 0,9,13,17,20 * * *"
   - name: verification_id
     type: string
-    default: "BVB5cctRxT%252FifPHwGzM9q2c%252BG53szUY8iDipOhkIAb%252FmSy64bK1Od%252FTftF%252F1NrBdTYm7hqnmCc3go8IWpPs80nQ%253D%253D"
+    default: "BVB5cctRxT/ifPHwGzM9q2c+G53szUY8iDipOhkIAb/mSy64bK1Od/TftF/1NrBdTYm7hqnmCc3go8IWpPs80nQ=="
   - name: q36
     type: string
     default: "a9441d902f38da7d2d25bf1f10001a319907"
@@ -24,7 +27,22 @@ config:
     default: "30002"
   - name: quota_id
     type: string
-    default: "60004"
+    default: "30002"
+  - name: send_type
+    type: string
+    default: "tixian"
+  - name: retry_on_expired
+    type: bool
+    default: false
+  - name: hedge
+    type: int
+    default: 1
+  - name: hedge_gap
+    type: float
+    default: 0.05
+  - name: warm_before
+    type: float
+    default: 1.5
   - name: timeout
     type: int
     default: 120
@@ -34,3 +52,24 @@ config:
   - name: retry_delay_ms
     type: int
     default: 4000
+  - name: code_ttl
+    type: int
+    default: 300
+  - name: sms_api
+    type: string
+    default: ""
+  - name: sms_json_key
+    type: string
+    default: "code"
+  - name: sms_wait
+    type: int
+    default: 60
+  - name: adb_read
+    type: bool
+    default: false
+  - name: adb_path
+    type: string
+    default: ""
+  - name: adb_wait
+    type: int
+    default: 60

@@ -12,33 +12,62 @@ import uuid
 import email.utils
 import threading
 import concurrent.futures
+import shutil
+import subprocess
 from datetime import datetime, timedelta
 import requests
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from astrbot.api.event import filter, AstrMessageEvent, MessageChain
 from astrbot.api.star import Context, Star
 from astrbot.api import logger
 
-VERSION = "2.8.3"
+VERSION = "3.0.0"
 
-# 提现请求到达服务器 = 整点后多少秒；5.0 = 整点后 5 秒开始发（写死，不读环境变量）
+# 提现请求到达服务器 = 整点后多少秒；5.0 = 整点后 5 秒开始发
 ARRIVE_AFTER = 5.0
 
-# 数美设备指纹 ID（提现时作为 verificationId，原值 base64，运行时按 encodeURIComponent 编码一次）
-# 链路：h5app.kuwo.cn/apps/earning-sign/bill.html 的 dealSmDeviceId ->
-#       SMSdk.getDeviceId() -> 数美 POST /deviceprofile/v4 服务端下发 detail.deviceId
-#       -> localStorage["SMDEVICEID"] -> 提现时 verificationId
-#
-# 【当前使用】用户 iPhone 真机抓包里的设备 ID（getWithdraw 原文解码两次后的原值）
-# 来源：真机 H5 提现抓包 verificationId=BbLRMBfv...TSg%253D%253D → 原值 BbLRMBfv...TSg==
-# 形态核对：89 字符、B 开头、== 结尾，与 quote 一次再发参的编码链路一致
-SM_DEVICE_ID_TRUSTED = "BbLRMBfvCP6byMw6jypA21N3lKyJo8oG9nWHAzdOXqoyMuZdRiPHWWlJcxKrLzYF9LtgbCjK2pbFS0CB6vBBTSg=="
+# ======================================================================
+# 接口与公共常量（同步自 酷我提现2元.py v3.0.0）
+# ======================================================================
+SIGN_BASE = 'https://integralapi.kuwo.cn/api/v1/online/sign'
+TIME_PROBE_URL = SIGN_BASE + '/v1/earningSignIn/newUserSignList'
+SEND_CODE_URL = SIGN_BASE + '/v1/withdraw/sendCode'
+WITHDRAW_URL = SIGN_BASE + '/v1/getWithdraw'
+WARM_URL = SIGN_BASE + '/v1/withdrawDetails'      # 只读小接口，用来提前建好 HTTPS 长连接
+VERIFY_CODE_URL = SIGN_BASE + '/v1/verifyBindPhone'  # 提现弹窗输完码先做一次校验（apiv=7）
+LOGIN_URL = 'http://ar.i.kuwo.cn/US_NEW/kuwo/login_kw'
 
-# 【备用】2026-11-28 由数美服务端新签发的设备 ID：设备全新、无数美历史，
-# 实测提现仍被判"账号存在风险"（新设备+提现动作 = 高风险），故不作为首选。
+DEFAULT_QUOTA_ID = '30002'  # 2 元档
+DEFAULT_Q36 = 'a9441d902f38da7d2d25bf1f10001a319907'
+# 旧脚本里已验证能过数美风控的 89 字符设备 ID（B+base64 形态，原值，发参前 quote 一次）
+TRUSTED_SM_DEVICE_ID = (
+    'BVB5cctRxT/ifPHwGzM9q2c+G53szUY8iDipOhkIAb/mSy64bK1Od/TftF/1NrBdTYm7hqnmCc3go8IWpPs80nQ=='
+)
+
+UA_ANDROID_H5 = (
+    'Mozilla/5.0 (Linux; Android 13; MEIZU 18 Pro Build/TKQ1.221114.001; wv) '
+    'AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/89.0.4389.72 '
+    'MQQBrowser/6.2 TBS/046295 Mobile Safari/537.36/ kuwopage'
+)
+UA_IOS = (
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 '
+    '(KHTML, like Gecko) Mobile/15E148 KWMusic/12.1.2.0 DeviceModel/iPhone18,3 '
+    'NetType/WWAN kuwopage'
+)
+
+CODE_VALID_SECONDS = 300  # 验证码 5 分钟有效；超过只告警不阻止
+DEFAULT_HEDGE = 1
+DEFAULT_HEDGE_GAP = 0.05
+DEFAULT_WARM_BEFORE = 1.5
+
+# 数美设备指纹 ID（提现时作为 verificationId）：默认统一用上面已验证过风控的设备 ID；
+# 若某账号临时改用其他设备 ID，把手机号加到 USE_FRESH_DEVICE_PHONES，或在插件目录
+# sm_device_ids.json 里写 {"18870799391": "Bxxx=="}（优先级最高，改 ID 不用动代码）
+SM_DEVICE_ID_TRUSTED = TRUSTED_SM_DEVICE_ID
+
 SM_DEVICE_IDS_FRESH = {
     "18870799391": "BAP9oCFgeZOKOEyIQ4f/9uoOtyQ8Qzmyczgzr/EpPCXaNCYvAx6sPUPVs5Oq5YdisHghZ6kRRthkbIGZLKTs1YQ==",
     "15507099836": "Bf+Yj4wLO5UM6kbBKf10ANGkvRnNUItTaFENQQRcRrRLz/o+Cj5VP7OwQwr831G/bfsfNLQLEYeNHmdKac+OAdw==",
@@ -46,15 +75,29 @@ SM_DEVICE_IDS_FRESH = {
     "18679716130": "Bd03JTpRU5tmKV8NgT9sA8HmMGNqfCIDhYdnZ+xUD1kZUXGl7ANZg7zBMLaB6dxRjTh887NjLSc80MZ6lfT36bw==",
     "18970712440": "BbhKghLm0rm0pLCUJBa2TRiE++WZZ03PAxKKSE5Kn0OQdNzvNG7uPdOQNWamMsagBe8rMPVAzqQzoKb/msB9BpA==",
 }
-# 按手机号取数美设备 ID：默认统一用已验证过风控的老设备 ID；
-# 若某账号临时改用 11-28 新签发的设备，把手机号加到下面的集合里即可。
 USE_FRESH_DEVICE_PHONES = set()
 
-# 【推荐】真机实采的设备 ID：插件目录下 sm_device_ids.json，格式 {"18870799391": "Bxxx=="}
-# 优先级最高，改 ID 不用动代码
 SM_DEVICE_MAP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sm_device_ids.json")
 # 用户的会话来源（QQ 的 unified_msg_origin）落盘，插件重启后定时任务依然能推送
 UMO_MAP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "umo_map.json")
+# 提现会话状态落盘（同一会话：登录 → 发码 → 确认，验证码只发一次并复用）
+SESSION_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "withdraw_sessions.json")
+
+
+def _normalize_device_id(value: str) -> str:
+    """把被 URL 编码过 1~N 次的设备 ID 还原为原始 base64 值（兼容旧配置里的 %252F/%253D 写法）。"""
+    s = str(value or '').strip()
+    for _ in range(4):
+        if '%' not in s:
+            break
+        try:
+            nxt = unquote(s)
+        except Exception:
+            break
+        if nxt == s:
+            break
+        s = nxt
+    return s
 
 
 def _load_sm_device_map():
@@ -62,7 +105,7 @@ def _load_sm_device_map():
         import json as _json
         with open(SM_DEVICE_MAP_FILE, 'r', encoding='utf-8') as f:
             d = _json.load(f)
-        return {str(k): str(v) for k, v in d.items() if v}
+        return {str(k): _normalize_device_id(v) for k, v in d.items() if v}
     except Exception:
         return {}
 
@@ -72,11 +115,93 @@ SM_DEVICE_MAP = _load_sm_device_map()
 
 def sm_device_id_for(phone: str) -> str:
     phone = str(phone)
-    if phone in SM_DEVICE_MAP:
-        return SM_DEVICE_MAP[phone]
+    if phone in SM_DEVICE_MAP and SM_DEVICE_MAP[phone]:
+        return _normalize_device_id(SM_DEVICE_MAP[phone])
     if phone in USE_FRESH_DEVICE_PHONES:
-        return SM_DEVICE_IDS_FRESH.get(phone) or SM_DEVICE_ID_TRUSTED
-    return SM_DEVICE_ID_TRUSTED
+        return _normalize_device_id(SM_DEVICE_IDS_FRESH.get(phone) or TRUSTED_SM_DEVICE_ID)
+    return TRUSTED_SM_DEVICE_ID
+
+
+# ======================================================================
+# 0. 提现会话状态落盘（同一会话：登录 → 发码 → 确认）
+# ======================================================================
+_SESSION_FILE_LOCK = threading.Lock()
+
+
+def _load_session_file() -> dict:
+    try:
+        with open(SESSION_STATE_FILE, 'r', encoding='utf-8') as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_session_file(states: dict):
+    try:
+        tmp = SESSION_STATE_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(states, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, SESSION_STATE_FILE)
+    except Exception as e:
+        logger.warning(f"保存提现会话状态失败: {e}")
+
+
+def get_session_state(user_id: str, phone: str) -> dict:
+    with _SESSION_FILE_LOCK:
+        states = _load_session_file()
+        st = (states.get(str(user_id)) or {}).get(str(phone))
+        return dict(st) if isinstance(st, dict) else {}
+
+
+def save_session_state(user_id: str, phone: str, st: dict):
+    if user_id is None:
+        return
+    with _SESSION_FILE_LOCK:
+        states = _load_session_file()
+        states.setdefault(str(user_id), {})[str(phone)] = dict(st)
+        _save_session_file(states)
+
+
+def clear_session_state(user_id: str, phone: str):
+    with _SESSION_FILE_LOCK:
+        states = _load_session_file()
+        ud = states.get(str(user_id))
+        if isinstance(ud, dict) and str(phone) in ud:
+            ud.pop(str(phone), None)
+            if not ud:
+                states.pop(str(user_id), None)
+            _save_session_file(states)
+
+
+def resolve_verification(st: dict = None, override: str = ''):
+    """返回 (raw, param)：显式指定按原值直传；否则用状态里保存的 raw/param；
+    默认使用 TRUSTED_SM_DEVICE_ID，按页面 JS 的 encodeURIComponent 编码一次。"""
+    if override:
+        raw = _normalize_device_id(override)
+        return raw, quote(raw, safe='')
+    if st and st.get('verificationIdRaw'):
+        raw = _normalize_device_id(st['verificationIdRaw'])
+        param = st.get('verificationIdParam') or quote(raw, safe='')
+        return raw, param
+    raw = TRUSTED_SM_DEVICE_ID
+    return raw, quote(raw, safe='')
+
+
+_TIME_SESSION = None
+
+
+def _get_time_session():
+    """校时专用长连接 session（keep-alive，降低 RTT 抖动）。"""
+    global _TIME_SESSION
+    if _TIME_SESSION is None:
+        s = requests.Session()
+        ad = requests.adapters.HTTPAdapter(pool_connections=2, pool_maxsize=2, max_retries=0)
+        s.mount('https://', ad)
+        s.mount('http://', ad)
+        _TIME_SESSION = s
+    return _TIME_SESSION
+
 
 # ======================================================================
 # 1. 加密常量
@@ -221,22 +346,64 @@ def encrypt_phone(phone):
     cipher = AES.new(b'ysiVkLJHHnvMWCHq', AES.MODE_CBC, b'ichYooX+Mb1gRetP')
     return base64.b64encode(cipher.encrypt(pad(phone, AES.block_size))).decode('utf-8')
 
+LOGIN_HEADERS = {
+    'User-Agent': 'Dalvik/2.1.0 (Linux; U; Android 10; MI 8 MIUI/V12.5.2.0.QEACNXM)',
+    'Accept': '*/*',
+    'Host': 'ar.i.kuwo.cn',
+    'Connection': 'Keep-Alive',
+    'Accept-Encoding': 'gzip',
+}
+
+
 def login_kuwo(username, password):
+    """登录酷我并返回同一会话的信息：{'loginUid','loginSid','appUid','cookies'}；失败返回 None。
+    发码与确认必须复用这一份 loginUid/loginSid/appUid/cookies，不能确认时重新登录。"""
     try:
-        q, encrypted_dev_id = get_q(username, password)
-        response = requests.get(
-            'http://ar.i.kuwo.cn/US_NEW/kuwo/login_kw',
-            headers={'User-Agent': 'Dalvik/2.1.0 (Linux; U; Android 10; MI 8 MIUI/V12.5.2.0.QEACNXM)',
-                     'Accept': '*/*', 'Host': 'ar.i.kuwo.cn', 'Connection': 'Keep-Alive', 'Accept-Encoding': 'gzip'},
-            params={'f': 'ar', 'q': q}, timeout=10)
-        set_cookie = response.headers.get('Set-Cookie', '')
-        m = {k: re.search(rf'{k}=([^;]+)', set_cookie) for k in ['uname3', 'websid', 'userid', 't3kwid']}
-        if all(m.values()):
-            return m['userid'].group(1), m['websid'].group(1), m['t3kwid'].group(1), encrypted_dev_id
-        return None
+        q, _ = get_q(username, password)
+        session = requests.Session()
+        resp = session.get(LOGIN_URL, headers=LOGIN_HEADERS, params={'f': 'ar', 'q': q}, timeout=15)
+        raw = resp.headers.get('Set-Cookie', '')
+
+        def pick(name):
+            v = resp.cookies.get(name)
+            if v:
+                return v
+            m = re.search(rf'(?:^|[;,\s]){name}=([^;,\s]+)', raw)
+            return m.group(1) if m else None
+
+        login_uid, login_sid, app_uid = pick('userid'), pick('websid'), pick('t3kwid')
+        if not (login_uid and login_sid and app_uid):
+            logger.warning(f"⚠️ 酷我登录失败：Cookie 解析不出 userid/websid/t3kwid（{username}，HTTP {resp.status_code}）")
+            return None
+        return {
+            'loginUid': login_uid,
+            'loginSid': login_sid,
+            'appUid': app_uid,
+            'cookies': requests.utils.dict_from_cookiejar(session.cookies),
+        }
     except Exception as e:
         logger.error(f"酷我登录异常: {e}")
         return None
+
+
+def build_session_state(phone, info, raw_sm, quota_id, q36):
+    raw_sm = _normalize_device_id(raw_sm) or TRUSTED_SM_DEVICE_ID
+    return {
+        'version': VERSION,
+        'phone': str(phone),
+        'savedAt': time.time(),
+        'loginUid': info['loginUid'],
+        'loginSid': info['loginSid'],
+        'appUid': info['appUid'],
+        'encryptedPhone': encrypt_phone(phone),
+        'verificationIdRaw': raw_sm,
+        'verificationIdParam': quote(raw_sm, safe=''),
+        'quotaId': str(quota_id or DEFAULT_QUOTA_ID),
+        'q36': str(q36 or DEFAULT_Q36),
+        'cookies': info.get('cookies') or {},
+        'code': None,
+        'codeRequestedAt': None,
+    }
 
 def check_withdraw_today(loginUid, loginSid, target_date_str=None):
     try:
@@ -264,65 +431,143 @@ def check_withdraw_today(loginUid, loginSid, target_date_str=None):
     except Exception:
         return False
 
-def _gen_verification_id() -> str:
-    """生成一次发码用的 verificationId（对齐真机格式：46字节随机 → base64(64字符, ==结尾) → URL编码一次，
-    requests 发参时再编码一次，最终请求里是 %253D%253D 结尾的形态）。"""
-    import base64 as _b64
-    import urllib.parse as _up
-    return _up.quote(_b64.b64encode(os.urandom(46)).decode(), safe='')
-
-def send_code_once(loginUid, loginSid, appUid, encrypted_phone, quota_id='60004', verification_id=''):
+def parse_json(resp):
     try:
-        # 盲盒档(60004)沿用旧版参数：terminal=1 / type=blindBox；其他档位用真机同款 terminal=2 / type=tixian
-        _is_blindbox = str(quota_id) == '60004'
-        params = {'loginUid': loginUid, 'loginSid': loginSid, 'mobile': encrypted_phone, 'appuid': appUid,
-                  'apiv': '9', 'terminal': '1' if _is_blindbox else '2', 'quotaId': quota_id,
-                  'type': 'blindBox' if _is_blindbox else 'tixian'}
-        if verification_id:
-            params['verificationId'] = verification_id
-        resp = requests.get(
-            'https://integralapi.kuwo.cn/api/v1/online/sign/v1/withdraw/sendCode',
-            params=params,
-            headers={'Host': 'integralapi.kuwo.cn', 'Connection': 'keep-alive',
-                     'Accept': 'application/json, text/plain, */*',
-                     'User-Agent': 'Mozilla/5.0 (Linux; Android 13; MEIZU 18 Pro; wv) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/89.0.4389.72 Mobile Safari/537.36 kuwopage',
-                     'Origin': 'https://h5app.kuwo.cn', 'X-Requested-With': 'cn.kuwo.player',
-                     'Referer': 'https://h5app.kuwo.cn/',
-                     'Accept-Encoding': 'gzip, deflate, br',
-                     'Accept-Language': 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7'},
-            timeout=5, verify=False)
-        text = resp.text
+        return resp.json()
+    except Exception:
+        pass
+    for enc in ('utf-8', 'gbk', 'utf-8-sig'):
         try:
-            data = resp.json()
-            combined = f"{data.get('msg', '')}|{data.get('data', {}).get('description', '')}"
-        except:
-            data = {}
-            combined = text
-        lower_text = (text + str(data.get('msg', '')) + str(data.get('data', {}).get('description', ''))).lower()
-        ok = '发送成功' in lower_text
-        # 发码成功时，响应里带本次验证码对应的 verificationId（可能是 body 字段，也可能在响应头）
-        vid = ""
-        if ok:
-            _d = data.get('data') if isinstance(data.get('data'), dict) else {}
-            for _k in ('verificationId', 'verification_id', 'verifyId', 'vid'):
-                if _d.get(_k):
-                    vid = str(_d[_k])
-                    break
-            if not vid:
-                for _k in ('verificationId', 'verification_id', 'verifyId', 'vid'):
-                    if data.get(_k):
-                        vid = str(data[_k])
-                        break
-            if not vid:
-                for _hk, _hv in resp.headers.items():
-                    if _hk.lower().replace('-', '') in ('verificationid', 'verifyid', 'vid') and _hv:
-                        vid = str(_hv)
-                        break
-            # 诊断：响应头 + body 全打出来，确认 verificationId 的真实位置
-            logger.info(f"📨 sendCode 响应头: {dict(resp.headers)} | body: {text[:260]}")
-        return ok, combined, vid
+            return json.loads(resp.content.decode(enc))
+        except Exception:
+            continue
+    return {}
+
+
+def summarize(api_json):
+    """返回 (msg, text, description, code)"""
+    if not isinstance(api_json, dict):
+        return '', '', '', ''
+    msg = str(api_json.get('msg') or '')
+    data = api_json.get('data')
+    code = api_json.get('code', '')
+    if isinstance(data, dict):
+        return msg, str(data.get('text') or ''), str(data.get('description') or ''), code
+    return msg, '', '', code
+
+
+def data_field(api_json, key):
+    data = api_json.get('data') if isinstance(api_json, dict) else None
+    return data.get(key) if isinstance(data, dict) else None
+
+
+SEND_HEADERS = {
+    'Host': 'integralapi.kuwo.cn',
+    'Connection': 'keep-alive',
+    'Accept': 'application/json, text/plain, */*',
+    'User-Agent': UA_ANDROID_H5,
+    'Origin': 'https://h5app.kuwo.cn',
+    'X-Requested-With': 'cn.kuwo.player',
+    'Sec-Fetch-Site': 'same-site',
+    'Sec-Fetch-Mode': 'cors',
+    'Sec-Fetch-Dest': 'empty',
+    'Referer': 'https://h5app.kuwo.cn/',
+    'Accept-Encoding': 'gzip, deflate',
+    'Accept-Language': 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7',
+}
+
+
+def confirm_headers(ua='ios'):
+    headers = {
+        'Host': 'integralapi.kuwo.cn',
+        'Accept': 'application/json, text/plain, */*',
+        'User-Agent': UA_IOS if ua == 'ios' else UA_ANDROID_H5,
+        'Origin': 'https://h5app.kuwo.cn',
+        'Referer': 'https://h5app.kuwo.cn/',
+        'Accept-Encoding': 'gzip, deflate',
+        'Connection': 'keep-alive',
+        'Sec-Fetch-Mode': 'cors',
+        'Sec-Fetch-Site': 'same-site',
+        'Sec-Fetch-Dest': 'empty',
+        'Accept-Language': 'zh-CN,zh-Hans;q=0.9',
+    }
+    if ua == 'android':
+        headers['X-Requested-With'] = 'cn.kuwo.player'
+    return headers
+
+
+def send_code_request(session, st, send_type='tixian', bind_device=False):
+    """发送一次提现验证码。返回 (ok, combined, quota_exhausted)，不改动 state。
+
+    参数严格按 H5 提现页 nodeCode 弹窗 + CommonParamsHandler 的实际请求：
+      loginUid/loginSid/mobile/appuid/appUid/apiv=9/terminal=1/quotaId/type + q36
+    普通提现档位的 type 是 "tixian"（app 代码 T.type || "tixian"），不是拆红包的 "blindBox"。
+    """
+    params = {
+        'loginUid': st['loginUid'],
+        'loginSid': st['loginSid'],
+        'mobile': st['encryptedPhone'],
+        'appuid': st['appUid'],
+        'appUid': st['appUid'],
+        'apiv': '9',
+        'terminal': '1',
+        'quotaId': st['quotaId'],
+        'type': send_type or '',
+        'q36': st['q36'],
+    }
+    if bind_device:
+        params['verificationId'] = st['verificationIdParam']
+
+    def once(p):
+        t0 = time.time()
+        resp = session.get(SEND_CODE_URL, headers=SEND_HEADERS, params=p, timeout=12, verify=False)
+        ms = (time.time() - t0) * 1000
+        data = parse_json(resp)
+        msg, text, desc, code = summarize(data)
+        combined = f'{msg}|{text}|{desc}'
+        status = data_field(data, 'status')
+        quota_flag = data_field(data, 'quotaFlag')
+        ok = (str(status) == '1') or ('发送成功' in combined) or (
+            str(msg).strip().lower() in ('success', '成功') and str(code) == '200')
+        quota_exhausted = str(quota_flag) == '1'
+        if quota_exhausted:
+            ok = False
+        logger.info(f"📨 发码 HTTP {resp.status_code} {ms:.0f}ms | status={status} quotaFlag={quota_flag} code={code} | {combined[:200]}")
+        if quota_exhausted:
+            logger.warning("⚠️ 提现额度不足（quotaFlag=1）：本时段名额已抢完，等刷新")
+        return ok, combined, quota_exhausted
+
+    ok, combined, quota_exhausted = once(params)
+    if not ok and not quota_exhausted and bind_device:
+        logger.info("⚠️ 带 verificationId 发码未成功，去掉该参数再发一次（同一会话）")
+        params.pop('verificationId', None)
+        ok, combined, quota_exhausted = once(params)
+    return ok, combined, quota_exhausted
+
+
+def verify_code_request(session, st, code):
+    """提现弹窗输完码后的校验：GET /v1/verifyBindPhone?loginUid&mobile&code&apiv=7
+    返回 (ok, detail)。仅校验，不消耗验证码。"""
+    params = {
+        'loginUid': st['loginUid'],
+        'mobile': st['encryptedPhone'],
+        'code': code,
+        'apiv': '7',
+    }
+    try:
+        t0 = time.time()
+        resp = session.get(VERIFY_CODE_URL, headers=SEND_HEADERS, params=params, timeout=10, verify=False)
+        ms = (time.time() - t0) * 1000
+        data = parse_json(resp)
+        msg, text, desc, api_code = summarize(data)
+        status = data_field(data, 'status')
+        combined = f'code={api_code} status={status} {msg}|{text}|{desc}'
+        ok = str(status) == '1'
+        logger.info(f"🔎 验证码预校验 HTTP {resp.status_code} {ms:.0f}ms | {combined[:220]}")
+        return ok, combined
     except Exception as e:
-        return False, str(e), ""
+        logger.warning(f"⚠️ 验证码校验异常: {e}")
+        return False, f'异常: {e}'
 
 FREQUENT_ERROR_KEYWORD = "频繁"
 
@@ -390,52 +635,329 @@ def poll_sms_code(api_tpl: str, phone: str, json_key: str = 'code', timeout: flo
         time.sleep(interval)
     return None
 
-def withdraw_confirm_once(session, phone, loginUid, loginSid, appUid, encrypted_phone, code, kwtxid, verification_id, q36, seq=1, max_extra_retries=3, retry_delay_ms=4000):
-    url = 'https://integralapi.kuwo.cn/api/v1/online/sign/v1/getWithdraw'
-    params = {'encry': '', 'type': '', 'quotaId': kwtxid, 'loginUid': loginUid, 'loginSid': loginSid,
-              'appuid': appUid, 'source': 'kwplayer_ip_12.1.2.0_TJ.ipa', 'version': '1', 'phone': encrypted_phone,
-              'apiv': '9', 'code': code, 'platform': 'ios',
-              'cliVersion': '12.1.2.0', 'q36': q36}
-    if verification_id:
-        params['verificationId'] = verification_id
-    headers = {'Host': 'integralapi.kuwo.cn', 'Accept': 'application/json, text/plain, */*',
-               'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 KWMusic/12.1.2.0 DeviceModel/iPhone18,3 NetType/WWAN kuwopage',
-               'Origin': 'https://h5app.kuwo.cn', 'Referer': 'https://h5app.kuwo.cn/',
-               'Accept-Encoding': 'gzip, deflate, br', 'Connection': 'keep-alive',
-               'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Site': 'same-site', 'Sec-Fetch-Dest': 'empty',
-               'Accept-Language': 'zh-CN,zh-Hans;q=0.9'}
-    log_lines, last_combined = [], ""
-    for attempt in range(1, max_extra_retries + 2):
+def build_confirm_params(st, code, quota_id=None, withdraw_type='', platform='ios',
+                         cli_version='12.1.2.0', source='kwplayer_ip_12.1.2.0_TJ.ipa'):
+    return {
+        'encry': '',
+        'type': withdraw_type or '',
+        'quotaId': str(quota_id or st.get('quotaId') or DEFAULT_QUOTA_ID),
+        'loginUid': st['loginUid'],
+        'loginSid': st['loginSid'],
+        'appuid': st['appUid'],
+        'appUid': st['appUid'],  # CommonParamsHandler 注入的重复参数（H5 实际请求里有）
+        'source': source,
+        'version': '1',
+        'phone': st['encryptedPhone'],
+        'verificationId': st.get('verificationIdParam') or quote(TRUSTED_SM_DEVICE_ID, safe=''),
+        'apiv': '9',
+        'code': code,
+        'platform': platform,
+        'cliVersion': cli_version,
+        'q36': st.get('q36') or DEFAULT_Q36,
+    }
+
+
+def is_success(combined):
+    return ('提现申请发起成功' in combined) or ('提现成功' in combined) or ('发起成功' in combined)
+
+
+def ms_clock():
+    return datetime.now().strftime("%H:%M:%S.%f")[:-3]
+
+
+def session_from_state(st):
+    session = requests.Session()
+    cookies = st.get('cookies') or {}
+    if cookies:
+        session.cookies = requests.utils.cookiejar_from_dict(cookies)
+    return session
+
+
+def new_confirm_session(st):
+    s = session_from_state(st)
+    adapter = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=4)
+    s.mount('https://', adapter)
+    s.mount('http://', adapter)
+    return s
+
+
+def do_confirm(session, st, code, retries=3, retry_delay=4.0, retry_on_expired=False, quota_id=None):
+    """立即确认（顺序重试，同一会话/同一验证码/同一份参数）。返回 (ok, combined, log_lines)。"""
+    params = build_confirm_params(st, code, quota_id=quota_id)
+    headers = confirm_headers('ios')
+    attempts = max(1, int(retries) + 1)
+    last = ''
+    log_lines = []
+    for i in range(1, attempts + 1):
+        t0 = time.time()
         try:
-            start = time.time()
-            resp = session.get(url, headers=headers, params=params, timeout=5, verify=False)
-            elapsed_ms = (time.time() - start) * 1000
-            result = resp.json() if resp.status_code == 200 else {}
-            data = result.get('data', {})
-            combined = f"{result.get('msg', '')}|{data.get('text', '')}|{data.get('description', '')}"
-            last_combined = combined
-            tag = "(第1次请求)" if attempt == 1 else f"(重试第{attempt-1}次)"
-            log_lines.append(f"[{time.strftime('%H:%M:%S.%f')[:-3]}] 📱{phone} #{seq} {tag} | 发出 {time.strftime('%H:%M:%S.%f', time.localtime(start))[:-3]} | {resp.status_code} | {elapsed_ms:.1f}ms | {combined[:200]}")
-            # 数美风控回显：anti-type/anti-result 直接反映设备是否被放行（真机成功时为 shumei/PASS）
-            _anti = {k: v for k, v in resp.headers.items() if k.lower().startswith('anti-')}
-            if _anti:
-                log_lines.append(f"🛡️ {phone} 风控头: {_anti}")
-            if FREQUENT_ERROR_KEYWORD in combined and attempt <= max_extra_retries:
-                log_lines.append(f"⚠️ {phone} 遭遇频繁错误，{retry_delay_ms}ms 后重试...")
-                time.sleep(retry_delay_ms / 1000.0)
-                continue
-            return log_lines, combined, "提现申请发起成功" in combined
+            resp = session.get(WITHDRAW_URL, headers=headers, params=params, timeout=12, verify=False)
         except Exception as e:
-            error_msg = f"异常: {e}"
-            tag = "(第1次请求)" if attempt == 1 else f"(重试第{attempt-1}次)"
-            log_lines.append(f"[{time.strftime('%H:%M:%S.%f')[:-3]}] 📱{phone} #{seq} {tag} | {error_msg}")
-            if attempt <= max_extra_retries:
-                log_lines.append(f"⚠️ {phone} 发生异常，{retry_delay_ms}ms 后重试...")
-                time.sleep(retry_delay_ms / 1000.0)
+            last = f'异常: {e}'
+            line = f'[{ms_clock()}] 第{i}/{attempts}次 | {last}'
+            log_lines.append(line)
+            logger.info(f"📱 {st.get('phone', '')} {line}")
+            if i < attempts:
+                time.sleep(retry_delay)
                 continue
-            return log_lines, error_msg, False
-    log_lines.append(f"重试{max_extra_retries}次后仍失败")
-    return log_lines, last_combined or "未知错误", False
+            return False, last, log_lines
+        ms = (time.time() - t0) * 1000
+        data = parse_json(resp)
+        msg, text, desc, api_code = summarize(data)
+        combined = f'{msg}|{text}|{desc}'
+        last = combined
+        line = f'[{ms_clock()}] 第{i}/{attempts}次 | HTTP {resp.status_code} | {ms:.1f}ms | code={api_code} | {combined[:300]}'
+        log_lines.append(line)
+        logger.info(f"📱 {st.get('phone', '')} {line}")
+        anti = {k: v for k, v in resp.headers.items() if k.lower().startswith('anti-')}
+        if anti:
+            logger.info(f"🛡️ {st.get('phone', '')} 风控头: {anti}")
+        if is_success(combined) or str(data_field(data, 'status')) == '1':
+            return True, combined, log_lines
+        if '频繁' in combined and i < attempts:
+            logger.info(f"⏳ {st.get('phone', '')} 频繁限制，{retry_delay:.1f}s 后重试（同一验证码、同一会话）")
+            time.sleep(retry_delay)
+            continue
+        if retry_on_expired and ('过期' in combined or '失效' in combined) and i < attempts:
+            logger.info(f"🔁 {st.get('phone', '')} 验证码提示过期，原参数重试一次（不重发码、不重新登录）")
+            continue
+        break
+    return False, last, log_lines
+
+
+# ---------------------------- 抢名额快发路径 ----------------------------
+def planned_fire_time(target_server, offset, rtt, arrive_after=0.0):
+    return target_server - offset + arrive_after - rtt / 2
+
+
+def build_prepared_request(st, code, quota_id=None, withdraw_type=''):
+    params = build_confirm_params(st, code, quota_id=quota_id, withdraw_type=withdraw_type)
+    headers = confirm_headers('ios')
+    return requests.Request('GET', WITHDRAW_URL, params=params, headers=headers).prepare()
+
+
+def warm_session(session, st):
+    """只读小请求：把 DNS/TCP/TLS 握手提前做完，并让连接回到连接池。"""
+    try:
+        r = session.get(
+            WARM_URL,
+            params={'loginUid': st['loginUid'], 'loginSid': st['loginSid'], 'pn': 1, 'rn': 1},
+            headers=confirm_headers('ios'),
+            timeout=8,
+            verify=False,
+        )
+        _ = r.content
+        return True
+    except Exception:
+        return False
+
+
+def warm_sessions_for_accounts(entries):
+    """entries: [{'sessions': [...], 'state': st}]，并发预热全部连接。"""
+    threads = []
+
+    def _warm(s, st):
+        warm_session(s, st)
+
+    for e in entries:
+        for s in e['sessions']:
+            t = threading.Thread(target=_warm, args=(s, e['state']), daemon=True)
+            t.start()
+            threads.append(t)
+    for t in threads:
+        t.join()
+
+
+def sleep_until(epoch, label=''):
+    while True:
+        rem = epoch - time.time()
+        if rem <= 0:
+            break
+        if rem > 0.02:
+            time.sleep(rem - 0.01)
+        else:
+            while time.time() < epoch:
+                pass
+            break
+    if label:
+        logger.info(f"⏰ 已到 {label}（{ms_clock()}）")
+
+
+def fire_race_accounts(entries, fire_epoch, gap=DEFAULT_HEDGE_GAP):
+    """多个账号同时整点快发：每个账号的每条会话在独立线程里等到 fire_epoch(+i*gap) 后发送。
+
+    entries: [{'phone': str, 'sessions': [Session, ...], 'prepared': PreparedRequest}]
+    返回 {phone: [{'ok','resp'|'err','ms'}, ...]}
+    """
+    results = {e['phone']: [None] * len(e['sessions']) for e in entries}
+    threads = []
+
+    def worker(phone, idx, sess, prepared):
+        if fire_epoch is not None:
+            sleep_until(fire_epoch + idx * gap)
+        t0 = time.time()
+        try:
+            resp = sess.send(prepared.copy(), timeout=12, verify=False)
+            results[phone][idx] = {'ok': True, 'resp': resp, 'ms': (time.time() - t0) * 1000}
+        except Exception as ex:
+            results[phone][idx] = {'ok': False, 'err': str(ex), 'ms': (time.time() - t0) * 1000}
+
+    for e in entries:
+        for i, sess in enumerate(e['sessions']):
+            t = threading.Thread(target=worker, args=(e['phone'], i, sess, e['prepared']), daemon=True)
+            threads.append(t)
+            t.start()
+    for t in threads:
+        t.join()
+    return results
+
+
+def report_race_results(phone, results):
+    """解析一个账号本轮的并发响应，返回 (any_ok, best_combined, all_combined)。"""
+    entries = []
+    for i, r in enumerate(results):
+        stamp = ms_clock()
+        if not r:
+            continue
+        if r['ok']:
+            resp = r['resp']
+            data = parse_json(resp)
+            msg, text, desc, api_code = summarize(data)
+            combined = f'{msg}|{text}|{desc}'
+            logger.info(f"📱{phone} [{stamp}] #{i + 1} | HTTP {resp.status_code} | {r['ms']:.0f}ms | code={api_code} | {combined[:220]}")
+            anti = {k: v for k, v in resp.headers.items() if k.lower().startswith('anti-')}
+            if anti:
+                logger.info(f"🛡️ {phone} #{i + 1} 风控头: {anti}")
+            entries.append({'combined': combined, 'success': is_success(combined) or str(data_field(data, 'status')) == '1', 'ms': r['ms']})
+        else:
+            logger.info(f"📱{phone} [{stamp}] #{i + 1} | 异常 | {r['ms']:.0f}ms | {r['err']}")
+            entries.append({'combined': f"异常: {r['err']}", 'success': False, 'ms': r['ms']})
+    ok_entries = [e for e in entries if e['success']]
+    if ok_entries:
+        ok_entries.sort(key=lambda e: e['ms'])
+        best = ok_entries[0]['combined']
+    else:
+        best = min(entries, key=lambda e: e['ms'])['combined'] if entries else ''
+    return bool(ok_entries), best, [e['combined'] for e in entries]
+
+
+# ---------------------------- adb 读验证码 ----------------------------
+CODE_AFTER_KEYWORD = re.compile(r'(?:验证码|校验码|动态码|安全码|verification\s*code|code)[^\d]{0,16}(\d{4,8})', re.I)
+
+
+def extract_code(text):
+    if not text:
+        return None
+    m = CODE_AFTER_KEYWORD.search(text)
+    if m:
+        return m.group(1)
+    if '酷我' in text or 'kuwo' in text.lower():
+        m = re.search(r'(?<!\d)(\d{6})(?!\d)', text)
+        if m:
+            return m.group(1)
+    return None
+
+
+def find_adb(explicit=''):
+    cands = []
+    explicit = str(explicit or '').strip()
+    if explicit:
+        cands.append(explicit)
+    env = os.getenv('ADB', '').strip()
+    if env:
+        cands.append(env)
+    w = shutil.which('adb')
+    if w:
+        cands.append(w)
+    local = os.getenv('LOCALAPPDATA') or ''
+    up = os.getenv('USERPROFILE') or ''
+    if local:
+        cands.append(os.path.join(local, r'Android\Sdk\platform-tools\adb.exe'))
+    if up:
+        cands.append(os.path.join(up, r'platform-tools\adb.exe'))
+    cands += [r'C:\platform-tools\adb.exe', r'D:\platform-tools\adb.exe']
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    return None
+
+
+def adb_run(adb, *args, timeout=12):
+    try:
+        p = subprocess.run(
+            [adb, '-d', *args],
+            capture_output=True,
+            timeout=timeout,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        out = (p.stdout or b'').decode('utf-8', 'ignore')
+        err = (p.stderr or b'').decode('utf-8', 'ignore')
+        return out, err
+    except Exception as e:
+        return '', str(e)
+
+
+def adb_read_code(adb, since_ts, note=None):
+    """从已连接手机的短信 / 通知 / logcat 里找最近的一条酷我验证码。"""
+    note = note or (lambda m: logger.info(m))
+    if not adb:
+        return None
+    out, err = adb_run(adb, 'get-state', timeout=8)
+    state_txt = (out + err).strip()
+    if out.strip() != 'device':
+        if 'unauthorized' in state_txt:
+            note('⚠️ adb 设备未授权：请在手机上点「允许 USB 调试」，再重新运行')
+        else:
+            note(f'⚠️ adb 未就绪：{state_txt or "没有设备"}')
+        return None
+
+    since_ms = int((since_ts - 180) * 1000)
+    found = []
+
+    # 1) 短信收件箱
+    out, err = adb_run(
+        adb, 'shell',
+        'content query --uri content://sms/inbox --projection body:date --sort "date DESC"',
+    )
+    for body, date_ms in re.findall(r'body=(.*?),\s*date=(\d+)', out, re.S):
+        try:
+            d = int(date_ms)
+        except ValueError:
+            continue
+        if d < since_ms:
+            continue
+        c = extract_code(body)
+        if c:
+            found.append((d, c))
+
+    # 2) 通知栏（酷我 App 的验证码短信通知 / 站内通知）
+    out, err = adb_run(adb, 'shell', 'dumpsys notification --noredact')
+    for block in out.split('NotificationRecord(')[1:]:
+        mpost = re.search(r'postTime=(\d+)', block) or re.search(r'\bwhen=(\d+)', block)
+        if mpost:
+            try:
+                if int(mpost.group(1)) < since_ms:
+                    continue
+            except ValueError:
+                pass
+        c = extract_code(block)
+        if c:
+            found.append((int(mpost.group(1)) if mpost else 0, c))
+
+    # 3) logcat 兜底（仅在以上都没读到时）
+    if not found:
+        out, err = adb_run(adb, 'logcat', '-d', '-t', '400')
+        for line in out.splitlines():
+            if ('验证码' in line or '酷我' in line) and re.search(r'\d{6}', line):
+                c = extract_code(line)
+                if c:
+                    found.append((0, c))
+
+    if not found:
+        return None
+    found.sort(key=lambda x: x[0], reverse=True)
+    return found[0][1]
+
 
 # ======================================================================
 # 3. AstrBot 插件主类
@@ -445,18 +967,47 @@ class KuwoPlugin(Star):
         super().__init__(context)
         self.config = config or {}
         self.default_auth_limit = self.config.get('default_auth_limit', 3)
-        self.verification_cron = self.config.get('verification_cron', "15 57 8,12,16,19 * * *")
+        self.verification_cron = (
+            self.config.get('default_verification_cron')
+            or self.config.get('verification_cron')
+            or "20 58 8,12,16,19 * * *"
+        )
         self.default_withdraw_cron = self.config.get('default_withdraw_cron', "0 0 0,9,13,17,20 * * *")
-        self.verification_id = self.config.get('verification_id', "BbLRMBfvCP6byMw6jypA21N3lKyJo8oG9nWHAzdOXqoyMuZdRiPHWWlJcxKrLzYF9LtgbCjK2pbFS0CB6vBBTSg%253D%253D")
-        self.q36 = self.config.get('q36', "a9441d902f38da7d2d25bf1f10001a319907")
-        self.kwtxid = self.config.get('kwtxid', "30002")
+        self.verification_id = _normalize_device_id(
+            self.config.get('verification_id') or TRUSTED_SM_DEVICE_ID
+        ) or TRUSTED_SM_DEVICE_ID
+        self.q36 = str(self.config.get('q36') or DEFAULT_Q36)
+        _kw = str(self.config.get('kwtxid') or DEFAULT_QUOTA_ID).strip() or DEFAULT_QUOTA_ID
+        if _kw == '60004':
+            logger.warning("⚠️ kwtxid=60004(盲盒档) 与提现流程不匹配，已自动改用 2 元档 30002")
+            _kw = DEFAULT_QUOTA_ID
+        self.kwtxid = _kw
         self.timeout = self.config.get('timeout', 300)
         self.max_retries = self.config.get('max_retries', 3)
-        self.retry_delay_ms = self.config.get('retry_delay_ms', 4000)
-        # 发码档位（60004 盲盒档），与提现档位 kwtxid(30002) 解耦；
-        # 若历史配置里被写成 30002，视为旧同步值，回落到 60004
-        _qi = str(self.config.get('quota_id') or '').strip()
-        self.quota_id = _qi if (_qi and _qi != '30002') else '60004'
+        self.retry_delay_ms = int(self.config.get('retry_delay_ms', 4000))
+        # 发码档位与提现档位保持一致（默认 30002 2元档）；旧配置里的 60004 盲盒档自动迁回 30002，
+        # 否则发码和确认的 quotaId/type 对不上（验证码会提示已过期/校验失败）
+        _qi = str(self.config.get('quota_id') or DEFAULT_QUOTA_ID).strip() or DEFAULT_QUOTA_ID
+        if _qi == '60004':
+            logger.warning("⚠️ quota_id=60004(盲盒档) 与 2 元提现档 30002 不一致，已自动改用 30002")
+            _qi = DEFAULT_QUOTA_ID
+        self.quota_id = _qi
+        self.send_type = str(self.config.get('send_type') or ('blindBox' if self.quota_id == '60004' else 'tixian')).strip() or 'tixian'
+        self.retry_on_expired = bool(self.config.get('retry_on_expired', False))
+        try:
+            self.hedge = max(1, min(8, int(self.config.get('hedge') if self.config.get('hedge') is not None else DEFAULT_HEDGE)))
+        except Exception:
+            self.hedge = DEFAULT_HEDGE
+        try:
+            _hg = self.config.get('hedge_gap')
+            self.hedge_gap = max(0.0, float(DEFAULT_HEDGE_GAP if _hg is None else _hg))
+        except Exception:
+            self.hedge_gap = DEFAULT_HEDGE_GAP
+        try:
+            _wb = self.config.get('warm_before')
+            self.warm_before = max(0.3, float(DEFAULT_WARM_BEFORE if _wb is None else _wb))
+        except Exception:
+            self.warm_before = DEFAULT_WARM_BEFORE
         # 短信自动取码（配了就不用再手动输入验证码）；插件配置没填时读环境变量 SMS_API
         self.sms_api = str(self.config.get('sms_api') or os.getenv('SMS_API') or '').strip()
         self.sms_json_key = str(self.config.get('sms_json_key') or os.getenv('SMS_JSON_KEY') or 'code').strip() or 'code'
@@ -464,15 +1015,19 @@ class KuwoPlugin(Star):
             self.sms_wait = float(self.config.get('sms_wait') or os.getenv('SMS_WAIT') or 60)
         except Exception:
             self.sms_wait = 60.0
-        # 手动提交的验证码本地保留多久（秒）：真实有效期由服务端判，本地放宽，避免整点前就过期
+        # adb 读手机短信验证码（未配 SMS_API 时的备选；建议只绑定一个账号时用）
+        self.adb_read = bool(self.config.get('adb_read', False))
+        self.adb_path = str(self.config.get('adb_path') or os.getenv('ADB') or '').strip()
         try:
-            self.code_ttl = float(self.config.get('code_ttl') or os.getenv('CODE_TTL') or 900)
+            self.adb_wait = float(self.config.get('adb_wait') or self.sms_wait or 60)
         except Exception:
-            self.code_ttl = 900.0
+            self.adb_wait = 60.0
+        # 验证码本地缓存有效期：服务端只有 5 分钟，本地默认也 300 秒
+        try:
+            self.code_ttl = float(self.config.get('code_ttl') or os.getenv('CODE_TTL') or CODE_VALID_SECONDS)
+        except Exception:
+            self.code_ttl = float(CODE_VALID_SECONDS)
         self.admin_qq = self.config.get('admin_qq', [])
-        # 触发→真正发出提现请求的实测开销（秒）：每场独立实测，不和上一场混合
-        self._send_overhead = 0.0
-        self._overhead_probed_key = None
         # 服务器当天已提标记（预登录时查 withdrawDetails，提现时跳过，避免"请求过于频繁"）
         self._today_withdrawn = {}
 
@@ -493,36 +1048,27 @@ class KuwoPlugin(Star):
         self._last_trigger_time = {}
         self._db_lock = asyncio.Lock()
         self._code_cache_mem = {}
-        # 发码返回的 verificationId 缓存（phone -> {"vid":..., "expire":...}），提现必须用本次发码的值
+        # 本场发码标记（phone -> {"vid": 设备ID, "expire":...}），用于提示语/自动配对
         self._verification_id_mem = {}
-        self._login_cache_mem = {}
         self._time_offset = 0.0
         self._time_offset_updated_at = 0.0
         self._rtt = 0.0
-        # 提现接口路径的本场实测往返（触发前探测，每场重置，不跨场）
-        self._withdraw_path_rtt = 0.0
-        self._withdraw_path_probed_key = None
-        self._withdraw_probe_task = None
         self._fired_marks = set()
         self._all_data_cache = None
         self._cron_cache = {}
         self._pre_login_tasks = {}
-        self._session_local = threading.local()
-        self._withdraw_warmed_at = 0.0
-        self._prelogin_task_key = None   # 【新增】提现预登录任务标记，每个整点只登录一次
-        # 【新增】共享 session，配置大连接池供预热复用
-        self._shared_session = requests.Session()
-        _adapter = requests.adapters.HTTPAdapter(
-            pool_connections=20,
-            pool_maxsize=20,
-            max_retries=0,
-        )
-        self._shared_session.mount('https://', _adapter)
-        self._shared_session.mount('http://', _adapter)
+        self._prelogin_task_key = None   # 提现预登录任务标记，每个整点只登录一次
 
-    def _get_thread_session(self) -> requests.Session:
-        # 【改】返回共享 session，保证预热连接能被提现请求复用
-        return self._shared_session
+    def _verification_raw_for(self, phone: str) -> str:
+        """解析账号的 verificationId 原值：sm_device_ids.json > 插件配置 > 内置可信设备 ID。"""
+        phone = str(phone)
+        if phone in SM_DEVICE_MAP and SM_DEVICE_MAP[phone]:
+            return _normalize_device_id(SM_DEVICE_MAP[phone])
+        if phone in USE_FRESH_DEVICE_PHONES:
+            return _normalize_device_id(SM_DEVICE_IDS_FRESH.get(phone) or self.verification_id)
+        if self.verification_id:
+            return _normalize_device_id(self.verification_id)
+        return sm_device_id_for(phone)
 
     # ---------- 数据持久化 ----------
     async def _retry_db_call(self, coro_func, *args, max_retries=5, base_delay=0.5, **kwargs):
@@ -578,15 +1124,22 @@ class KuwoPlugin(Star):
                 all_data[user_id] = self._get_default_user_data()
                 await self._save_all_data_unlocked(all_data)
             else:
-                # 迁移旧验证码 cron：场前5分钟(55) → 场前3分钟(57)，避免提现时验证码刚好过期
+                # 迁移旧验证码 cron：55/57 分（场前 5/3 分钟，常因验证码过期失败）→ 58:20（场前约 100 秒）
                 ud = all_data[user_id]
                 changed = False
+                _old_crons = {
+                    "15 55 8,12,16,19 * * *",
+                    "15 57 8,12,16,19 * * *",
+                    "12 55 8,12,16,19 * * *",
+                    "15 55 8,12,16,20 * * *",
+                    "15 57 8,12,16,20 * * *",
+                }
                 job = ud.get('scheduled_job')
-                if job and job.get('cron') == "15 55 8,12,16,19 * * *":
-                    job['cron'] = "15 57 8,12,16,19 * * *"
+                if job and job.get('cron') in _old_crons:
+                    job['cron'] = "20 58 8,12,16,19 * * *"
                     changed = True
-                if ud.get('cron') == "15 55 8,12,16,19 * * *":
-                    ud['cron'] = "15 57 8,12,16,19 * * *"
+                if ud.get('cron') in _old_crons:
+                    ud['cron'] = "20 58 8,12,16,19 * * *"
                     changed = True
                 if changed:
                     await self._save_all_data_unlocked(all_data)
@@ -732,33 +1285,82 @@ class KuwoPlugin(Star):
             lines.append(f"{emoji} {acc['phone']}")
         return "\n".join(lines)
 
-    def _send_code_for_phone_sync(self, phone: str, password: str, check_today: bool = False) -> tuple:
-        """发码；配了 SMS_API 就把短信码一起取回来。返回 (phone, msg, ok, code)"""
+    def _poll_adb_code(self, since_ts: float, timeout: float = 60.0):
+        """通过 adb 轮询连接手机的验证码短信/通知/logcat（未找到 adb 立即返回 None）。"""
+        adb = find_adb(self.adb_path)
+        if not adb:
+            logger.info("ℹ️ 没找到 adb，跳过手机读码")
+            return None
+        deadline = time.time() + max(5.0, float(timeout or 60))
+        _last_note = [None]
+
+        def _note(msg):
+            if _last_note[0] != msg:
+                _last_note[0] = msg
+                logger.warning(msg)
+
+        while time.time() < deadline:
+            c = adb_read_code(adb, since_ts, note=_note)
+            if c:
+                return c
+            time.sleep(0.5)
+        return None
+
+    def _send_code_for_phone_sync(self, phone: str, password: str, check_today: bool = False,
+                                  user_id: str = None) -> tuple:
+        """登录 → 建立会话状态（落盘）→ 同一会话发码 →（可选）自动读码+预校验。
+        返回 (phone, msg, ok, code)"""
         try:
-            login = login_kuwo(phone, password)
-            if not login:
+            info = login_kuwo(phone, password)
+            if not info:
                 return (phone, "登录失败", False, None)
-            uid, sid, appuid, _ = login
-            if check_today and check_withdraw_today(uid, sid, self._get_effective_today_str()):
+            raw_sm = self._verification_raw_for(phone)
+            st = build_session_state(phone, info, raw_sm, self.quota_id, self.q36)
+            if check_today and check_withdraw_today(st['loginUid'], st['loginSid'], self._get_effective_today_str()):
                 return (phone, "今日已提现，跳过", False, None)
-            # 发码不带 verificationId（与真机抓包一致）；quotaId 用发码档位 quota_id（60004 盲盒档），
-            # 不跟提现档位 kwtxid(30002) 绑定
-            _t0 = time.time()
-            success, msg, vid = send_code_once(uid, sid, appuid, encrypt_phone(phone), self.quota_id, '')
-            if success and vid:
-                self._verification_id_mem[phone] = {"vid": vid, "expire": time.time() + 600}
-                msg = f"{msg} (vid:{vid[:10]}...)"
+            t0 = time.time()
+            session = session_from_state(st)
+            ok, combined, quota_exhausted = send_code_request(session, st, self.send_type)
+            if not ok:
+                if quota_exhausted:
+                    return (phone, f"本时段名额已抢完 | {combined[:160]}", False, None)
+                return (phone, combined[:200] or "发送验证码失败", False, None)
+            st['codeRequestedAt'] = time.time()
+            st['code'] = None
+            if user_id is not None:
+                save_session_state(user_id, phone, st)
+            self._verification_id_mem[phone] = {"vid": raw_sm, "expire": time.time() + 600, "ts": time.time()}
+            msg = f"验证码已发送（{st['quotaId']}/{self.send_type}）"
             code = None
-            if success and self.sms_api:
-                # 只认这次发码之后收到的短信，避免把上一场的旧码配给本场 vid
-                code = poll_sms_code(self.sms_api, phone, self.sms_json_key, self.sms_wait, 2.0, since=_t0)
-                if code:
-                    msg = f"{msg} | 自动取码 {code[:2]}****"
-                else:
+            if self.sms_api:
+                # 只认这次发码之后收到的短信，避免把上一场的旧码配给本场会话
+                code = poll_sms_code(self.sms_api, phone, self.sms_json_key, self.sms_wait, 2.0, since=t0)
+                if not code:
                     msg = f"{msg} | 等了 {self.sms_wait:.0f}s 没取到短信码"
-            return (phone, msg, success, code)
+            elif self.adb_read:
+                code = self._poll_adb_code(t0, self.adb_wait)
+                if not code:
+                    msg = f"{msg} | 等了 {self.adb_wait:.0f}s 没从手机读到验证码"
+            if code:
+                st['code'] = code
+                if user_id is not None:
+                    save_session_state(user_id, phone, st)
+                okv, _detail = verify_code_request(session, st, code)
+                msg = f"{msg} | 自动取码 {code[:2]}****" + ("" if okv else "（预校验未通过，仍已缓存）")
+            return (phone, msg, True, code)
         except Exception as e:
             return (phone, f"异常: {e}", False, None)
+
+    def _remember_code(self, user_id: str, phone: str, code: str):
+        """缓存验证码（内存 + 落盘会话），同一会话确认时直接取用。"""
+        now = time.time()
+        self._code_cache_mem.setdefault(user_id, {})[phone] = {
+            "code": code, "expire": now + self.code_ttl, "ts": now}
+        st = get_session_state(user_id, phone)
+        if st:
+            st['code'] = code
+            st['codeRequestedAt'] = st.get('codeRequestedAt') or now
+            save_session_state(user_id, phone, st)
 
     def _parse_phone_selection(self, text: str, accounts: list) -> tuple:
         if text == "all":
@@ -783,7 +1385,8 @@ class KuwoPlugin(Star):
         auto_phones = []
         if task_phones:
             task_results = await asyncio.gather(*[
-                asyncio.to_thread(self._send_code_for_phone_sync, p, account_map[p], check_today) for p in task_phones
+                asyncio.to_thread(self._send_code_for_phone_sync, p, account_map[p], check_today, user_id)
+                for p in task_phones
             ])
             for item in task_results:
                 item = tuple(item) if isinstance(item, (tuple, list)) else (None,)
@@ -973,7 +1576,7 @@ class KuwoPlugin(Star):
             yield event.plain_result(
                 "📝 请输入cron表达式（格式：秒 分 时 日 月 周）\n"
                 "支持：*（任意）、数字、逗号分隔、范围(1-5)、步长(*/5)\n"
-                "例如：15 55 8,12,16,19 * * *\n输入 0 取消")
+                "例如：20 58 8,12,16,19 * * *（整点前100秒发码）\n输入 0 取消")
         elif has_rule and text == "2":
             setattr(event, '_timer_choice_processed', True)
             self._update_state(user_id, step='confirm_delete_timer')
@@ -1216,15 +1819,14 @@ class KuwoPlugin(Star):
                     return
                 _lines = []
                 for _ph, _cd in _pairs:
-                    self._code_cache_mem.setdefault(user_id, {})[_ph] = {
-                        "code": _cd, "expire": time.time() + self.code_ttl, "ts": time.time()}
+                    self._remember_code(user_id, _ph, _cd)
                     _t = asyncio.create_task(self._pre_login(user_id, _ph))
                     self._pre_login_tasks[(user_id, _ph)] = _t
                     _v = self._verification_id_mem.get(_ph) or {}
                     if _v.get('vid') and time.time() <= _v.get('expire', 0):
                         _lines.append(f"✅ {_ph}：{_cd}（verificationId 已配对）")
                     else:
-                        _lines.append(f"⚠️ {_ph}：{_cd}（本号最近没通过机器人发码，缺本场 vid，整点大概率校验失败）")
+                        _lines.append(f"⚠️ {_ph}：{_cd}（本号最近没通过机器人发码，缺本场会话，整点大概率校验失败）")
                 if _errs:
                     _lines.append(f"⚠️ 有 {len(_errs)} 段没看懂，已忽略：{('，'.join(_errs))[:80]}")
                 _lines.append("👉 提交完就可以等整点，各号独立并发提现")
@@ -1282,16 +1884,16 @@ class KuwoPlugin(Star):
             return
         if user_id not in self._code_cache_mem:
             self._code_cache_mem[user_id] = {}
-        self._code_cache_mem[user_id][phone] = {"code": text, "expire": time.time() + self.code_ttl, "ts": time.time()}
+        self._remember_code(user_id, phone, text)
         task = asyncio.create_task(self._pre_login(user_id, phone))
         self._pre_login_tasks[(user_id, phone)] = task
 
-        # 关键校验：这个码必须来自"机器人本场发码"，否则没有配套 verificationId，整点必报验证码校验失败
+        # 关键校验：这个码必须来自"机器人本场发码"，否则没有配套会话，整点必报验证码校验失败
         _v = self._verification_id_mem.get(phone) or {}
         if _v.get("vid") and time.time() <= _v.get("expire", 0):
             _vid_txt = f"verificationId 已配对（{str(_v['vid'])[:10]}…）"
         else:
-            _vid_txt = "⚠️ 本号最近没有通过机器人发码，缺本场 verificationId，整点大概率报「验证码校验失败」→ 先在菜单「2️⃣ 获取验证码」发一次码再提交"
+            _vid_txt = "⚠️ 本号最近没有通过机器人发码，缺本场会话，整点大概率报「验证码校验失败」→ 先在菜单「2️⃣ 获取验证码」发一次码再提交"
         yield event.plain_result(f"✅ 验证码 {text} 已缓存（{int(self.code_ttl)}秒有效）\n{_vid_txt}")
         self._update_state(user_id, menu='main', step=None)
         self._schedule_timeout(user_id)
@@ -1429,21 +2031,26 @@ class KuwoPlugin(Star):
 
     # ---------- 预登录 ----------
     async def _pre_login(self, user_id: str, phone: str):
+        """确保该账号有一份可复用的提现会话。已有发码会话时不重新登录（重新登录会让
+        发码与确认的 loginUid/loginSid/cookies 对不上，验证码就会提示已过期/校验失败）。"""
         try:
+            st = get_session_state(user_id, phone)
+            if st and st.get('loginUid') and st.get('loginSid') and st.get('appUid'):
+                logger.info(f"ℹ️ {phone} 已有发码会话，跳过重新登录")
+                return
             user_data = await self._load_data(user_id)
             password = next((a.get("password") for a in user_data.get("accounts", []) if a.get("phone") == phone), None)
             if not password:
                 logger.warning(f"预登录跳过：{phone} 无密码")
                 return
-            logger.info(f"🔄 开始预登录 {phone} ...")
-            login_result = await asyncio.to_thread(login_kuwo, phone, password)
-            if not login_result:
-                logger.warning(f"⚠️ 预登录失败: {phone}")
+            logger.info(f"🔄 开始登录并建立提现会话 {phone} ...")
+            info = await asyncio.to_thread(login_kuwo, phone, password)
+            if not info:
+                logger.warning(f"⚠️ 登录失败: {phone}")
                 return
-            uid, sid, appuid, _ = login_result
-            self._login_cache_mem.setdefault(user_id, {})[phone] = {
-                "uid": uid, "sid": sid, "appuid": appuid, "expire": time.time() + 600}
-            logger.info(f"✅ 预登录成功并缓存: {phone}")
+            st = build_session_state(phone, info, self._verification_raw_for(phone), self.quota_id, self.q36)
+            save_session_state(user_id, phone, st)
+            logger.info(f"✅ 提现会话已建立并落盘: {phone}")
         except Exception as e:
             logger.error(f"预登录异常: {e}")
 
@@ -1469,7 +2076,8 @@ class KuwoPlugin(Star):
         return "📨 请输入要发送验证码的账号序号（多个用逗号分隔），输入 all 发送全部，输入 0 返回：\n" + "\n".join(lines)
 
     # ---------- 核心提现 ----------
-    async def _process_withdraw(self, user_id: str, event: AstrMessageEvent = None, trigger_ts: float = None, dry_run: bool = False) -> str:
+    async def _process_withdraw(self, user_id: str, event: AstrMessageEvent = None, trigger_ts: float = None,
+                                dry_run: bool = False, race_ctx: dict = None) -> str:
         user_data = await self._load_data(user_id)
         if not user_data["accounts"]:
             return "❌ 请先绑定账号"
@@ -1481,140 +2089,180 @@ class KuwoPlugin(Star):
         accounts = user_data["accounts"][:auth_limit] if auth_limit != -1 else user_data["accounts"]
         if not accounts:
             return "❌ 没有可用的账号"
+
         codes = dict(user_data.get("verification_codes", {}))
         codes.update(self._code_cache_mem.get(user_id, {}))
+
+        # 合并落盘会话里的验证码：插件重启 / 内存缓存丢了也能正常整点确认
+        states = {}
         valid_accounts = []
+        now_ts = time.time()
         for acc in accounts:
             phone = acc["phone"]
-            code_info = codes.get(phone)
-            if code_info and time.time() <= code_info.get("expire", 0):
+            st = get_session_state(user_id, phone)
+            if st:
+                states[phone] = st
+                ci = codes.get(phone)
+                if (not ci) or now_ts > ci.get("expire", 0):
+                    if st.get("code") and st.get("codeRequestedAt"):
+                        try:
+                            _ts = float(st["codeRequestedAt"])
+                        except Exception:
+                            _ts = None
+                        if _ts and now_ts <= _ts + self.code_ttl + 60:
+                            codes[phone] = {"code": st["code"], "expire": _ts + self.code_ttl + 60, "ts": _ts}
+            ci = codes.get(phone)
+            if ci and now_ts <= ci.get("expire", 0):
                 valid_accounts.append(acc)
         if not valid_accounts:
             return "❌ 所有账号均未配置有效验证码，请先获取验证码"
+        if dry_run:
+            return "dry-run"
 
-        _send_samples = []
-
-        async def withdraw_single(acc):
+        extra_results = []   # (phone, msg, ok)：不进入确认请求的账号（今日已提/无会话）
+        prepared_items = []
+        for acc in valid_accounts:
             phone = acc["phone"]
-            # 服务器当天记录已提：整点不再请求，避免"请求过于频繁"
             if phone in self._today_withdrawn.get(user_id, set()):
-                return (phone, "今日已提现（服务器），跳过", "今日已提现（服务器），跳过", False)
-            code_info = codes.get(phone)
-            if not code_info:
-                return (phone, None, "跳过（无验证码）", False)
-            task_key = (user_id, phone)
-            pre_task = self._pre_login_tasks.get(task_key)
-            if (not dry_run) and pre_task is not None and not pre_task.done():
-                logger.info(f"⏳ {phone} 预登录任务未完成，等待最多 3 秒...")
+                extra_results.append((phone, "今日已提现（服务器），跳过", False))
+                continue
+            st = states.get(phone)
+            if not st:
+                # 手动在 App 里发码提交的场景：补登录一次，建立与确认一致的会话状态
+                info = await asyncio.to_thread(login_kuwo, phone, acc.get("password", ""))
+                if not info:
+                    extra_results.append((phone, "登录失败（无会话）", False))
+                    continue
+                st = build_session_state(phone, info, self._verification_raw_for(phone), self.quota_id, self.q36)
+                save_session_state(user_id, phone, st)
+                states[phone] = st
+            ci = codes[phone]
+            code = str(ci["code"])
+            _req_at = st.get("codeRequestedAt") or ci.get("ts")
+            try:
+                age = int(time.time() - float(_req_at)) if _req_at else 0
+            except Exception:
+                age = 0
+            if age > CODE_VALID_SECONDS:
+                logger.warning(f"⚠️ {phone} 验证码已发出 {age}s（服务端有效期约 {CODE_VALID_SECONDS}s），仍尝试提交")
+            else:
+                logger.info(f"⚡ {phone} 同一会话确认 | 码龄 {age}s | 设备ID {str(st.get('verificationIdRaw', ''))[:10]}...")
+            prepared_items.append({
+                "phone": phone, "state": st, "code": code, "code_info": ci, "age": age,
+            })
+
+        final_map = {}
+
+        # ---------- 立即提现：同一会话顺序确认（频繁等 retry_delay 重试） ----------
+        if prepared_items and race_ctx is None:
+            async def withdraw_single(item):
+                phone = item["phone"]
+                st = item["state"]
+                sess = new_confirm_session(st)
                 try:
-                    await asyncio.wait_for(asyncio.shield(pre_task), timeout=3.0)
-                    logger.info(f"✅ {phone} 预登录任务已完成")
-                except asyncio.TimeoutError:
-                    logger.warning(f"⚠️ {phone} 预登录任务等待超时，继续走缓存/实时登录")
+                    ok, combined, _lines = await asyncio.to_thread(
+                        do_confirm, sess, st, item["code"], self.max_retries,
+                        self.retry_delay_ms / 1000.0, self.retry_on_expired, self.kwtxid)
                 except Exception as e:
-                    logger.warning(f"⚠️ {phone} 等待预登录任务异常: {e}")
-            if pre_task is not None and pre_task.done():
-                self._pre_login_tasks.pop(task_key, None)
+                    ok, combined = False, f"异常: {e}"
+                finally:
+                    try:
+                        sess.close()
+                    except Exception:
+                        pass
+                return phone, (combined or "未知错误")[:300], ok
 
-            cached = self._login_cache_mem.get(user_id, {}).get(phone)
-            if cached and time.time() <= cached.get("expire", 0):
-                uid, sid, appuid = cached["uid"], cached["sid"], cached["appuid"]
-                logger.info(f"⚡ {phone} 命中预登录缓存，直接提现")
-            elif dry_run:
-                # dry-run 不真登录，只测到这一步的耗时
-                if trigger_ts:
-                    _send_samples.append(time.time() - trigger_ts)
-                return (phone, None, "dry-run", False)
-            else:
-                logger.info(f"🔐 {phone} 缓存未命中，走实时登录...")
-                login_result = await asyncio.to_thread(login_kuwo, phone, acc["password"])
-                if not login_result:
-                    return (phone, None, "登录失败", False)
-                uid, sid, appuid, _ = login_result
+            for phone, msg, ok in await asyncio.gather(*[withdraw_single(it) for it in prepared_items]):
+                final_map[phone] = (msg, ok)
 
-            if trigger_ts:
-                # 记录"触发→此刻真正要发请求"的耗时，供下一场自动提前
-                _send_samples.append(time.time() - trigger_ts)
-            if dry_run:
-                # 覆盖 to_thread 调度耗时：真实路径在发出前还要提交一次线程池
-                self._get_thread_session()
-                await asyncio.to_thread(time.time)
-                return (phone, None, "dry-run", False)
-            session = self._get_thread_session()
-            # verificationId 是数美设备 ID（真机 WebView localStorage["SMDEVICEID"]），
-            # 不是发码返回的凭证；按手机号取本机设备 ID，再按页面 JS 的
-            # encodeURIComponent 编码一次（requests 发参会再编码一次，最终形如 %253D%253D）
-            _vid_info = self._verification_id_mem.get(phone)
-            _raw_smid = sm_device_id_for(phone)
-            _code_age = int(time.time() - code_info.get("ts", time.time())) if code_info else 0
-            if _vid_info and time.time() <= _vid_info.get("expire", 0) and _vid_info.get("vid"):
-                _verification_id = quote(str(_vid_info["vid"]), safe='')
-                logger.info(f"🔑 {phone} 使用本场发码 verificationId: {_verification_id[:12]}... | 码龄 {_code_age}s")
-            else:
-                _verification_id = quote(_raw_smid, safe='')
-                logger.warning(f"⚠️ {phone} 没有本场发码 verificationId，退回设备 ID（码龄 {_code_age}s，这类请求最容易被判「验证码校验失败」）: {_verification_id[:12]}...")
-            log_lines, final_msg, is_success = await asyncio.to_thread(
-                withdraw_confirm_once, session, phone, uid, sid, appuid, encrypt_phone(phone), code_info["code"],
-                self.kwtxid, _verification_id, self.q36, 1, self.max_retries, self.retry_delay_ms)
-            for _l in log_lines:
-                logger.info(_l)
-            return (phone, final_msg, final_msg, is_success)
+        # ---------- 整点快发：预建请求 + 多会话预热 + 到点并发发射 ----------
+        elif prepared_items and race_ctx is not None:
+            fire_local = race_ctx.get("fire_local") or time.time()
+            active = {}
+            for item in prepared_items:
+                item["sessions"] = [new_confirm_session(item["state"]) for _ in range(self.hedge)]
+                item["prepared"] = build_prepared_request(item["state"], item["code"], quota_id=self.kwtxid)
+                active[item["phone"]] = item
+            try:
+                warm_at = fire_local - self.warm_before
+                if time.time() < warm_at:
+                    await asyncio.sleep(warm_at - time.time())
+                if time.time() < fire_local - 0.35:
+                    await asyncio.to_thread(warm_sessions_for_accounts, list(active.values()))
+                attempts = max(1, int(self.max_retries) + 1)
+                for attempt in range(1, attempts + 1):
+                    if not active:
+                        break
+                    entries = list(active.values())
+                    epoch = fire_local if attempt == 1 else time.time() + 0.02
+                    raw = await asyncio.to_thread(fire_race_accounts, entries, epoch, self.hedge_gap)
+                    retry_active = {}
+                    for phone, item in list(active.items()):
+                        ok_any, best, allc = report_race_results(phone, raw.get(phone, []))
+                        if ok_any:
+                            final_map[phone] = ((best or "提现成功")[:300], True)
+                            continue
+                        item["last"] = best
+                        item["allc"] = allc
+                        joined = "|".join(allc or [])
+                        can_retry = (attempt < attempts) and (
+                            "频繁" in joined or (self.retry_on_expired and ("过期" in joined or "失效" in joined)))
+                        if can_retry:
+                            retry_active[phone] = item
+                        else:
+                            final_map[phone] = ((best or "未知错误")[:300], False)
+                    active = retry_active
+                    if active and attempt < attempts:
+                        logger.info(f"⏳ 第{attempt}轮未成功，{self.retry_delay_ms / 1000:.1f}s 后用同一验证码重试: {list(active.keys())}")
+                        await asyncio.sleep(self.retry_delay_ms / 1000.0)
+            finally:
+                for item in prepared_items:
+                    for s in item.get("sessions", []):
+                        try:
+                            s.close()
+                        except Exception:
+                            pass
 
-        results = await asyncio.gather(*[withdraw_single(acc) for acc in valid_accounts])
-        if _send_samples:
-            self._note_send_overhead(sum(_send_samples) / len(_send_samples))
-        success_count = sum(1 for r in results if r[3])
-        result_lines = [f"{'✅ 提现成功' if r[3] else '❌ 提现失败'} {r[0]}: {r[2]}" for r in results]
-        skipped_phones = [acc["phone"] for acc in accounts if acc["phone"] not in [r[0] for r in results]]
-        for phone in skipped_phones:
+        results = list(extra_results)
+        for item in prepared_items:
+            phone = item["phone"]
+            msg, ok = final_map.get(phone, ("未执行", False))
+            results.append((phone, msg, ok))
+
+        success_count = sum(1 for r in results if r[2])
+        result_lines = [f"{'✅ 提现成功' if r[2] else '❌ 提现失败'} {r[0]}: {r[1]}" for r in results]
+        valid_phones = {acc["phone"] for acc in valid_accounts}
+        for phone in [acc["phone"] for acc in accounts if acc["phone"] not in valid_phones]:
             result_lines.append(f"⏭️ {phone}: 无有效验证码，已跳过")
         if success_count > 0 and auth_limit != -1:
             user_data["auth_limit"] = max(0, user_data["auth_limit"] - success_count)
-        for phone in [r[0] for r in results if r[3]]:
+        for phone in [r[0] for r in results if r[2]]:
             user_data.get("verification_codes", {}).pop(phone, None)
             if user_id in self._code_cache_mem:
                 self._code_cache_mem[user_id].pop(phone, None)
             self._verification_id_mem.pop(phone, None)
-            if user_id in self._login_cache_mem:
-                self._login_cache_mem[user_id].pop(phone, None)
+            clear_session_state(user_id, phone)
         today = self._get_effective_today_str()
         user_data.setdefault("daily_withdraw", {}).setdefault(today, {})
-        for phone, _, _, ok in results:
+        for phone, _, ok in results:
             if ok:
                 user_data["daily_withdraw"][today][phone] = True
         total = len(accounts)
         summary = (f"📊 【提现完成】\n✅ 成功: {success_count}\n❌ 失败: {len(results) - success_count}\n"
-                   f"⏭️ 跳过: {total - len(valid_accounts) + (len(valid_accounts) - len(results))}\n"
+                   f"⏭️ 跳过: {total - len(valid_accounts)}\n"
                    f"📈 剩余可用次数: {'无限制' if user_data['auth_limit'] == -1 else user_data['auth_limit']}\n"
                    f"━━━━━━━━━━━━\n")
         full_result = summary + "\n".join(result_lines)
         user_data["last_withdraw_log"] = {"time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "result": full_result}
-        if not dry_run:
-            await self._save_data(user_id, user_data)
+        await self._save_data(user_id, user_data)
         return full_result
-
-    def _note_send_overhead(self, overhead: float):
-        """每场独立实测发送开销，直接覆盖旧值，不和上一场混合。"""
-        if overhead <= 0 or overhead > 0.2:
-            return
-        self._send_overhead = min(max(overhead, 0.0), 0.08)
-
-    async def _probe_send_overhead(self, user_id: str):
-        """每场触发前空跑一遍提现预处理路径（不发 HTTP），测本场"任务开始→发请求"的本地开销。"""
-        self._send_overhead = 0.0  # 每场重置，不和上一场混合
-        try:
-            _t0 = time.time()
-            await self._process_withdraw(user_id, None, trigger_ts=_t0, dry_run=True)
-            logger.info(f"⏱️ 本场发送开销实测: {self._send_overhead*1000:.1f}ms")
-        except Exception as e:
-            logger.debug(f"发送开销探测失败: {e}")
 
     async def _do_withdraw(self, user_id: str, event: AstrMessageEvent) -> str:
         result = await self._process_withdraw(user_id, event)
         return result + "\n" + await self._get_main_menu_text(user_id)
 
     # ---------- 定时任务执行 ----------
-    async def _execute_withdraw_scheduled_job(self, user_id: str, preloaded_data: dict = None):
+    async def _execute_withdraw_scheduled_job(self, user_id: str, preloaded_data: dict = None, race_ctx: dict = None):
         _job_start = time.time()
         lock_key = f"{user_id}_withdraw"
         now = datetime.now()
@@ -1632,7 +2280,7 @@ class KuwoPlugin(Star):
                 return
             user_data['withdraw_scheduled_job']['last_executed'] = now.strftime('%Y-%m-%d %H:%M:%S')
             # 提现请求优先打出去：写库挪到提现完成后再做，避免占用整点前关键的那几十毫秒
-            result = await self._process_withdraw(user_id, None, trigger_ts=_job_start)
+            result = await self._process_withdraw(user_id, None, trigger_ts=_job_start, race_ctx=race_ctx)
             await self._save_data(user_id, user_data)
             state = self._get_state(user_id)
             umo = state.get('umo') or self._umo_map.get(user_id)
@@ -1705,95 +2353,55 @@ class KuwoPlugin(Star):
             logger.info(f"用户 {user_id} 无会话，消息未发送: {message}")
 
     # ---------- 时间校准（酷我服务器时间） ----------
-    async def _calibrate_time(self, samples=10):
-        """用酷我 newUserSignList 返回的 curTime 校准本机时间，返回 (offset, rtt)（本机时间 + offset = 服务器时间）。
-        取 RTT 最小的样本；样本数越大越稳。"""
-        time_probe_url = 'https://integralapi.kuwo.cn/api/v1/online/sign/v1/earningSignIn/newUserSignList'
+    def _probe_server_time_sync(self):
+        t0 = time.time()
+        try:
+            resp = _get_time_session().get(TIME_PROBE_URL, timeout=5, verify=False)
+            t1 = time.time()
+            if resp.status_code != 200:
+                return None
+            ct = parse_json(resp).get('curTime')
+            if ct is None:
+                return None
+            server_sec = float(ct)
+            if server_sec > 1e12:          # 毫秒时间戳
+                server_sec /= 1000.0
+            rtt = t1 - t0
+            return rtt, server_sec - (t1 - rtt / 2)
+        except Exception:
+            return None
+
+    def _calibrate_time_sync(self, samples=8):
         samples_list = []
-        for _ in range(samples):
-            try:
-                t0 = time.time()
-                resp = await asyncio.to_thread(requests.get, time_probe_url, timeout=5, verify=False)
-                t1 = time.time()
-                if resp.status_code != 200:
-                    continue
-                data = resp.json()
-                ct = data.get('curTime')
-                if ct is None:
-                    continue
-                server_sec = float(ct)
-                if server_sec > 1e12:          # 毫秒时间戳
-                    server_sec /= 1000.0
-                rtt = t1 - t0
-                offset = server_sec - (t1 - rtt / 2)
-                samples_list.append((rtt, offset))
-            except Exception as e:
-                logger.debug(f"酷我时间校准失败: {e}")
+        for i in range(samples):
+            s = self._probe_server_time_sync()
+            if s:
+                samples_list.append(s)
+            if i < samples - 1:
+                time.sleep(0.03)
+        if not samples_list:
+            return None
+        samples_list.sort(key=lambda x: x[0])
+        return samples_list
+
+    async def _calibrate_time(self, samples=8):
+        """用酷我 newUserSignList 返回 curTime 校准（keep-alive 连接取最小 RTT 样本）。"""
+        samples_list = await asyncio.to_thread(self._calibrate_time_sync, samples)
         if not samples_list:
             logger.warning("⚠️ 酷我时间校准失败：无法获取服务器时间，使用本地时间")
             return 0.0, 0.0
-        samples_list.sort(key=lambda x: x[0])
         best_rtt, best_offset = samples_list[0]
         rtts = [f"{r*1000:.0f}ms" for r, _ in samples_list]
         logger.info(f"⏱️ 酷我时间校准完成：偏移 {best_offset*1000:+.0f}ms (最优RTT {best_rtt*1000:.0f}ms/{len(samples_list)}样本, 所有RTT [{', '.join(rtts)}])")
         return best_offset, best_rtt
 
-    async def _probe_withdraw_path_rtt(self):
-        """本场触发前实测提现接口路径的真实往返：空参数请求，服务器秒回参数错误，
-        不消耗验证码/额度/授权次数。每场独立实测，网络波动不跨场。"""
-        self._withdraw_path_rtt = 0.0  # 每场重置
-        try:
-            def _one():
-                t0 = time.time()
-                try:
-                    resp = requests.get(
-                        'https://integralapi.kuwo.cn/api/v1/online/sign/v1/getWithdraw',
-                        params={'apiv': '9'}, timeout=3, verify=False)
-                    resp.close()
-                except Exception:
-                    return None
-                return (time.time() - t0) * 1000.0
-
-            samples = []
-            for _ in range(3):
-                r = await asyncio.to_thread(_one)
-                if r:
-                    samples.append(r)
-            if samples:
-                self._withdraw_path_rtt = min(samples) / 1000.0
-                logger.info(f"📡 提现接口路径本场实测往返 {min(samples):.1f}ms（每场独立，不跨场）")
-        except Exception as e:
-            logger.debug(f"提现路径探测失败: {e}")
-
     def _get_calibrated_now_ts(self) -> float:
         return time.time() + self._time_offset
 
-    # ---------- 提现连接预热 ----------
-    async def _warm_up_withdraw(self, n: int = 6):
-        """并发建立 n 条 TLS 连接，让提现第一发零握手"""
-        try:
-            session = self._shared_session
-
-            def _one():
-                try:
-                    session.head('https://integralapi.kuwo.cn/', timeout=3, verify=False)
-                except Exception:
-                    pass
-
-            def _do_warm():
-                with concurrent.futures.ThreadPoolExecutor(max_workers=n) as ex:
-                    list(ex.map(lambda _: _one(), range(n)))
-
-            await asyncio.to_thread(_do_warm)
-            logger.info(f"🔥 提现连接预热完成（{n} 条）")
-        except Exception as e:
-            logger.debug(f"提现连接预热失败: {e}")
-
-    # ---------- 【新增】提现预登录 ----------
+    # ---------- 提现预登录 ----------
     async def _pre_login_for_withdraw(self, user_id: str, user_data: dict):
-        """整点前提现预登录：并发登录所有目标账号，缓存凭证。
-        不依赖验证码——验证码只是提现参数，59:58 提交也能用。
-        """
+        """整点前准备：确保目标账号都有会话（优先复用发码时的同一会话，绝不覆盖重新登录），
+        并用该会话查询服务器当天是否已提。"""
         accounts = user_data.get("accounts", [])
         if not accounts:
             return
@@ -1806,26 +2414,28 @@ class KuwoPlugin(Star):
         # 每场重置"服务器已提"标记，不和上一场混
         self._today_withdrawn.pop(user_id, None)
 
-        async def _login_one(acc):
+        async def _prepare_one(acc):
             phone = acc["phone"]
             try:
-                result = await asyncio.to_thread(login_kuwo, phone, acc["password"])
-                if result:
-                    uid, sid, appuid, _ = result
-                    self._login_cache_mem.setdefault(user_id, {})[phone] = {
-                        "uid": uid, "sid": sid, "appuid": appuid, "expire": time.time() + 600}
-                    logger.info(f"⚡ 提现预登录成功: {phone}")
-                    # 顺手查服务器当天记录：今天已提就标记，整点不再白打 4 次
-                    today = self._get_effective_today_str()
-                    if await asyncio.to_thread(check_withdraw_today, uid, sid, today):
-                        self._today_withdrawn.setdefault(user_id, set()).add(phone)
-                        logger.info(f"⏭️ {phone} 服务器记录显示今日已提，本场跳过")
+                st = get_session_state(user_id, phone)
+                if not (st and st.get('loginUid') and st.get('loginSid') and st.get('appUid')):
+                    info = await asyncio.to_thread(login_kuwo, phone, acc["password"])
+                    if not info:
+                        logger.warning(f"⚠️ 提现预登录失败: {phone}")
+                        return
+                    st = build_session_state(phone, info, self._verification_raw_for(phone), self.quota_id, self.q36)
+                    save_session_state(user_id, phone, st)
+                    logger.info(f"⚡ 提现会话已建立: {phone}")
                 else:
-                    logger.warning(f"⚠️ 提现预登录失败: {phone}")
+                    logger.info(f"🔑 {phone} 复用发码会话（不重新登录）")
+                today = self._get_effective_today_str()
+                if await asyncio.to_thread(check_withdraw_today, st['loginUid'], st['loginSid'], today):
+                    self._today_withdrawn.setdefault(user_id, set()).add(phone)
+                    logger.info(f"⏭️ {phone} 服务器记录显示今日已提，本场跳过")
             except Exception as e:
                 logger.warning(f"⚠️ 提现预登录异常 {phone}: {e}")
 
-        await asyncio.gather(*[_login_one(acc) for acc in target_accounts])
+        await asyncio.gather(*[_prepare_one(acc) for acc in target_accounts])
         # 兜底：配了 SMS_API 但本地没码（定时任务漏了/短信来晚了）→ 整点前再补取一次
         if self.sms_api:
             mem_codes = self._code_cache_mem.setdefault(user_id, {})
@@ -1834,21 +2444,25 @@ class KuwoPlugin(Star):
                 cur = mem_codes.get(phone)
                 if cur and time.time() <= cur.get("expire", 0):
                     continue
-                vid = self._verification_id_mem.get(phone)
-                if not vid or time.time() > vid.get("expire", 0):
+                st = get_session_state(user_id, phone)
+                if not st or not st.get("codeRequestedAt"):
                     continue
                 try:
-                    c = await asyncio.to_thread(fetch_sms_code, self.sms_api, phone, self.sms_json_key)
+                    c = await asyncio.to_thread(fetch_sms_code, self.sms_api, phone, self.sms_json_key,
+                                                since=st.get("codeRequestedAt"))
                 except Exception:
                     c = None
                 if c:
-                    mem_codes[phone] = {"code": c, "expire": time.time() + self.code_ttl, "ts": time.time()}
+                    now_ts = time.time()
+                    mem_codes[phone] = {"code": c, "expire": now_ts + self.code_ttl, "ts": now_ts}
+                    st['code'] = c
+                    save_session_state(user_id, phone, st)
                     logger.info(f"📩 {phone} 整点前兜底取码 {c[:2]}****")
                 else:
                     logger.warning(f"⚠️ {phone} 整点前兜底取码仍然为空")
         logger.info(f"✅ 用户 {user_id} 提现预登录完成（{len(target_accounts)} 个账号）")
 
-    # ---------- 整点前自动发码（配了 SMS_API 时）----------
+    # ---------- 整点前自动发码（场前约 90~130 秒）----------
     async def _auto_send_codes_before_withdraw(self, user_id: str, user_data: dict):
         try:
             accounts = user_data.get('accounts', [])
@@ -1856,12 +2470,14 @@ class KuwoPlugin(Star):
             if auth_limit == 0 or not accounts:
                 return
             target = accounts[:auth_limit] if auth_limit != -1 else accounts
-            # 3 分钟内已经发过码（比如"定时获取验证码"任务刚跑过）就不要再发一次，避免两套 vid/码打架
             _now = time.time()
-            if any((self._verification_id_mem.get(a["phone"]) or {}).get("expire", 0) - _now > 420 for a in target):
-                logger.info(f"📨 用户 {user_id} 近期已发过码，跳过自动发码")
-                return
-            # 自己的"定时获取验证码"任务本来就会在整点前发码 → 不再重复发，防止两套 vid 打架
+            # 5 分钟内已经发过码（定时任务刚跑过/手动刚发）就不要再发，避免覆盖还在有效期内的码
+            for a in target:
+                st = get_session_state(user_id, a["phone"])
+                if st and st.get("codeRequestedAt") and (_now - float(st["codeRequestedAt"])) < max(60, CODE_VALID_SECONDS - 20):
+                    logger.info(f"📨 用户 {user_id} 近期已发过码，跳过自动发码")
+                    return
+            # 自己的"定时获取验证码"任务本来就会在整点前发码 → 不再重复发，防止两套会话/码打架
             _job = user_data.get('scheduled_job') or {}
             if _job.get('enabled') and _job.get('cron'):
                 try:
@@ -1878,6 +2494,9 @@ class KuwoPlugin(Star):
             for acc in target:
                 cur = mem.get(acc["phone"])
                 if cur and time.time() <= cur.get("expire", 0):
+                    continue
+                st = get_session_state(user_id, acc["phone"])
+                if st and st.get("codeRequestedAt") and (_now - float(st["codeRequestedAt"])) < max(60, CODE_VALID_SECONDS - 20):
                     continue
                 todo.append(acc)
             if not todo:
@@ -1987,8 +2606,8 @@ class KuwoPlugin(Star):
                 next_time, next_uid, next_typ, next_udata = events[0]
                 _now_for_next = now_srv
                 delay = (next_time - _now_for_next).total_seconds()
-                # 整点前约 3 分钟自动发码：配了 SMS_API 就自动取码；没配就把码推给用户手动提交
-                if next_typ == 'withdraw' and 120 <= delay <= 200:
+                # 整点前约 90~130 秒自动发码（对齐脚本 code_lead=90s，避免验证码放太久过期）
+                if next_typ == 'withdraw' and 90 <= delay <= 130:
                     _precode_ident = (next_uid, 'precode', int(next_time.timestamp()))
                     if _precode_ident not in self._fired_marks:
                         self._fired_marks.add(_precode_ident)
@@ -2003,12 +2622,7 @@ class KuwoPlugin(Star):
                     self._time_offset, self._rtt = await self._calibrate_time()
                     self._time_offset_updated_at = time.time()
 
-                # 预热窗口放宽到 1~20 秒，每 3 秒一次
-                if next_typ == 'withdraw' and 1 <= delay <= 20 and (now_ts - self._withdraw_warmed_at) > 3:
-                    asyncio.create_task(self._warm_up_withdraw())
-                    self._withdraw_warmed_at = time.time()
-
-                # 【新增】整点前 1~30 秒：预登录所有目标账号（每个提现任务只做一次）
+                # 整点前 1~30 秒：准备提现会话 + 查今日是否已提（每个整点只做一次）
                 if next_typ == 'withdraw' and 1 <= delay <= 30:
                     task_key = f"{next_uid}_{next_time.strftime('%Y%m%d%H%M')}"
                     if self._prelogin_task_key != task_key:
@@ -2016,50 +2630,26 @@ class KuwoPlugin(Star):
                         logger.info(f"🔐 触发提现预登录: 用户 {next_uid}, 距整点 {delay:.1f}s")
                         asyncio.create_task(self._pre_login_for_withdraw(next_uid, next_udata))
 
-                # 每场触发前实测提现接口路径往返（与预登录同窗口，每场一次，本场网络，不跨场）
-                if next_typ == 'withdraw' and 1 <= delay <= 30:
-                    _wprobe_key = next_time.strftime('%Y%m%d%H%M')
-                    if self._withdraw_path_probed_key != _wprobe_key:
-                        self._withdraw_path_probed_key = _wprobe_key
-                        self._withdraw_probe_task = asyncio.create_task(self._probe_withdraw_path_rtt())
-
-                # 每场触发前空跑一次，测本场发送开销（不和上一场混）
-                if next_typ == 'withdraw' and 1 <= delay <= 20:
-                    _probe_key = next_time.strftime('%Y%m%d%H%M')
-                    if self._overhead_probed_key != _probe_key:
-                        self._overhead_probed_key = _probe_key
-                        for _nt2, _uid2, _typ2, _udata2 in events:
-                            if _typ2 == 'withdraw' and (_udata2.get('accounts') or []):
-                                await self._probe_send_overhead(_uid2)
-                                if self._send_overhead > 0:
-                                    break
-
-                # 探测任务通常 1 秒内完成；发令前先等它，确保 fire_target 用的是提现路径真实 RTT
-                if next_typ == 'withdraw':
-                    _pt = self._withdraw_probe_task
-                    if _pt is not None and not _pt.done():
-                        try:
-                            await asyncio.wait_for(asyncio.shield(_pt), timeout=1.5)
-                        except Exception:
-                            pass
-
                 next_ts = next_time.timestamp()
                 _arrive_next = ARRIVE_AFTER if next_typ == 'withdraw' else 0.0
-                # 发令时刻提前 RTT/2，再减去"触发→真正发出请求"的实测开销，让请求到达服务器时正好整点
-                _overhead = self._send_overhead if next_typ == 'withdraw' else 0.0
-                _wrtt_cur = (self._withdraw_path_rtt if self._withdraw_path_rtt > 0 else self._rtt) if next_typ == 'withdraw' else 0.0
-                fire_target = next_ts + _arrive_next - (_wrtt_cur / 2) - _overhead
+                # 服务器校时后的发令时刻：到达时刻减 RTT/2（线程内 sleep_until 精确等到该时刻再发）
+                _wrtt_cur = self._rtt if next_typ == 'withdraw' else 0.0
+                fire_target = next_ts + _arrive_next - (_wrtt_cur / 2)
+                # 提前 3 秒派发提现任务：足够预建请求、预热所有会话连接，线程再等到 fire_target 发射
+                _PREWARM_LEAD = 3.0
+                _dispatch_lead = _PREWARM_LEAD if next_typ == 'withdraw' else 0.0
+                wait_target = fire_target - _dispatch_lead
                 _bw_start = time.time()
                 logger.info(
                     f"⏱️ 进入发令等待: 类型 {next_typ}, 目标 {next_time.strftime('%H:%M:%S')}, "
-                    f"发令时刻 {time.strftime('%H:%M:%S.%f', time.localtime(fire_target))[:-3]}(本地口径), "
-                    f"距发令 {fire_target - (time.time() + self._time_offset):.3f}s, "
-                    f"RTT/2 {_wrtt_cur/2*1000:.1f}ms, 开销 {_overhead*1000:.1f}ms"
+                    f"发送时刻 {time.strftime('%H:%M:%S.%f', time.localtime(fire_target - self._time_offset))[:-3]}(本地口径), "
+                    f"距派发 {wait_target - (time.time() + self._time_offset):.3f}s, "
+                    f"RTT/2 {_wrtt_cur/2*1000:.1f}ms"
                 )
                 _bw_deadline = time.time() + max(next_ts - time.time(), 0) + ARRIVE_AFTER + 5
                 while self.scheduler_running:
                     now_ref = (time.time() + self._time_offset) if next_typ == 'withdraw' else time.time()
-                    r = fire_target - now_ref
+                    r = wait_target - now_ref
                     if r <= 0.0005:
                         break
                     if time.time() > _bw_deadline:
@@ -2072,7 +2662,7 @@ class KuwoPlugin(Star):
                         await asyncio.sleep(0)
 
                 _bw_elapsed = time.time() - _bw_start
-                _bw_late = (time.time() + self._time_offset) - fire_target
+                _bw_late = (time.time() + self._time_offset) - wait_target
                 if _bw_late > 0.15:
                     logger.warning(
                         f"⚠️ 发令等待醒来偏晚 {_bw_late*1000:.0f}ms（实际等待 {_bw_elapsed:.3f}s），事件循环可能有阻塞"
@@ -2088,21 +2678,21 @@ class KuwoPlugin(Star):
                     now_ref = (time.time() + self._time_offset) if typ == 'withdraw' else time.time()
                     _arrive = ARRIVE_AFTER if typ == 'withdraw' else 0.0
                     _rr = 0.0
-                    _oh = 0.0
+                    _lead = 0.0
                     if typ == 'withdraw':
                         # 必须与本场 fire_target 用同一份 RTT 快照（_wrtt_cur），
                         # 否则探测任务在等待期间完成、RTT 变小，判定会要求比发令点更晚，整场静默丢失
                         _rr = _wrtt_cur / 2
-                        _oh = _overhead
+                        _lead = _dispatch_lead
                     ident = (uid, typ, int(nt.timestamp()))
-                    if now_ref >= nt.timestamp() + _arrive - _rr - _oh - 0.005:
+                    if now_ref >= nt.timestamp() + _arrive - _rr - _lead - 0.005:
                         if ident in self._fired_marks:
                             continue
                         self._fired_marks.add(ident)
                         fired.append((nt, uid, typ, udata))
 
-                # 兜底：已到发令点却仍为空（任何 RTT/时钟异常），强制触发本场提现，绝不让整点请求丢失
-                if not fired and next_typ == 'withdraw' and (time.time() + self._time_offset) >= fire_target:
+                # 兜底：已到派发点却仍为空（任何 RTT/时钟异常），强制触发本场提现，绝不让整点请求丢失
+                if not fired and next_typ == 'withdraw' and (time.time() + self._time_offset) >= wait_target:
                     for nt, uid, typ, udata in events:
                         if typ != 'withdraw':
                             continue
@@ -2112,10 +2702,10 @@ class KuwoPlugin(Star):
                         self._fired_marks.add(ident)
                         fired.append((nt, uid, typ, udata))
                     if fired:
-                        logger.warning(f"⚠️ 已到发令点但常规判定为空，强制触发 {len(fired)} 个提现任务")
+                        logger.warning(f"⚠️ 已到派发点但常规判定为空，强制触发 {len(fired)} 个提现任务")
 
                 if not fired:
-                    # 本场已提前 RTT/2 触发过（fired_marks 命中），但服务器时间还没到整点，
+                    # 本场已提前派发过（fired_marks 命中），但服务器时间还没到整点，
                     # 下一轮 _get_next_match_time 仍会返回同一整点。这里睡到整点过去再继续：
                     # 既不空转刷屏，也把事件循环让给刚创建的提现任务，避免请求被推迟发出。
                     _wait_left = next_ts - (time.time() + self._time_offset)
@@ -2132,10 +2722,13 @@ class KuwoPlugin(Star):
                 for nt, uid, typ, udata in fired:
                     _eta = None
                     if typ == 'withdraw':
-                        _wrtt_eta = _wrtt_cur / 2
-                        _eta = time.time() + self._time_offset + _wrtt_eta + _overhead
+                        _fire_local = nt.timestamp() + ARRIVE_AFTER - (_wrtt_cur / 2) - self._time_offset
+                        _eta = _fire_local + (self._time_offset) + (_wrtt_cur / 2)
+                        race_ctx = {'fire_local': _fire_local, 'target_ts': nt.timestamp()}
+                    else:
+                        race_ctx = None
                     logger.info(
-                        f"⏰ 触发准时任务: 用户 {uid}, 类型 {typ}, 目标 {nt.strftime('%H:%M:%S')}, "
+                        f"⏰ 派发准时任务: 用户 {uid}, 类型 {typ}, 目标 {nt.strftime('%H:%M:%S')}, "
                         f"本地实际 {datetime.now().strftime('%H:%M:%S.%f')[:-3]}, "
                         f"时钟偏移 {self._time_offset*1000:+.0f}ms"
                         + (f", 预计到达 {time.strftime('%H:%M:%S.%f', time.localtime(_eta))[:-3]}(服务器)" if _eta is not None else "")
@@ -2143,7 +2736,7 @@ class KuwoPlugin(Star):
                     if typ == 'code':
                         asyncio.create_task(self._execute_scheduled_job(uid, preloaded_data=udata))
                     else:
-                        asyncio.create_task(self._execute_withdraw_scheduled_job(uid, preloaded_data=udata))
+                        asyncio.create_task(self._execute_withdraw_scheduled_job(uid, preloaded_data=udata, race_ctx=race_ctx))
 
             except Exception as e:
                 logger.error(f"调度循环异常: {e}")
@@ -2458,7 +3051,7 @@ class KuwoPlugin(Star):
                 yield event.plain_result(self._admin_menu())
                 return
             task_results = await asyncio.gather(*[
-                asyncio.to_thread(self._send_code_for_phone_sync, p["phone"], p["password"], False)
+                asyncio.to_thread(self._send_code_for_phone_sync, p["phone"], p["password"], False, p.get("uid"))
                 for p in all_phones
             ])
             results = []
@@ -2472,8 +3065,7 @@ class KuwoPlugin(Star):
                 if ok and code:
                     owner = next((x.get('uid') for x in all_phones if x['phone'] == p), None)
                     if owner:
-                        self._code_cache_mem.setdefault(owner, {})[p] = {
-                            "code": code, "expire": time.time() + self.code_ttl, "ts": time.time()}
+                        self._remember_code(owner, p, code)
             result_msg = f"📨 全部验证码发送完成\n✅ 成功: {total_success}\n❌ 失败: {len(task_results) - total_success}\n详情：\n" + "\n".join(results)
             yield event.plain_result(result_msg)
             self._update_state(user_id, menu='admin', step=None)
@@ -2687,6 +3279,15 @@ class KuwoPlugin(Star):
             if "scheduled_job" not in user_data:
                 user_data["scheduled_job"] = {"cron": self.verification_cron, "enabled": True, "last_executed": None}
                 updated = True
+            _old_verify_crons = {
+                "15 55 8,12,16,19 * * *", "15 57 8,12,16,19 * * *", "12 55 8,12,16,19 * * *",
+                "15 55 8,12,16,20 * * *", "15 57 8,12,16,20 * * *",
+            }
+            _vjob = user_data.get("scheduled_job") or {}
+            if _vjob.get("cron") in _old_verify_crons:
+                _vjob["cron"] = "20 58 8,12,16,19 * * *"
+                updated = True
+                logger.info(f"🔄 已更新用户 {user_id} 的验证码Cron为 20 58 8,12,16,19 * * *")
             if "withdraw_scheduled_job" not in user_data:
                 user_data["withdraw_scheduled_job"] = {"cron": self.default_withdraw_cron, "enabled": True, "last_executed": None}
                 updated = True
