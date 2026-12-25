@@ -10,7 +10,7 @@
 
 - **多账号支持**：一个 QQ 号可绑定多个酷我账号，并发提现。
 - **旧版数据自动迁移（v3.0.2）**：启动时自动从旧 KV 命名空间 `yourname/astrbot_plugin_kuwo`（旧 author=YourName）和早期 `data/kuwo_data.json` 迁移绑定账号、授权次数、提现记录与定时配置到新命名空间，并合并当前已绑定的账号；辅助文件统一迁到 `data/plugin_data/astrbot_plugin_kuwo/`。
-- **发码不校验授权次数（v3.0.1）**：授权次数为 0 也能正常发送验证码（发码免费、不扣授权）；只有提现成功才扣减授权次数。
+- **发码校验授权次数（v3.0.3）**：发送验证码前校验授权次数（只校验不扣减，提现成功才扣授权）；授权次数为 0 无法发码，需要先到「酷我管理 → 修改授权次数」增加次数。`-1` 表示无限制，`>0` 时只对授权范围内的账号发码。
 - **同一会话发码→确认（v3.0.1）**：登录后建立会话状态并落盘（`withdraw_sessions.json`），发码、缓存验证码、确认提现全程复用同一份 `loginUid/loginSid/appUid/cookies/verificationId/quotaId/q36`，不再在确认前重新登录；修复验证码仍在有效期却提示“已过期/校验失败”的问题。
 - **参数对齐真机 H5**：2 元档发码与确认统一 `quotaId=30002`、`type=tixian`，确认请求带 `appuid&appUid` 重复参数、`verificationId` 设备 ID、`platform=ios`、`source=kwplayer_ip_12.1.2.0_TJ.ipa` 等完整参数；响应同时认可 `status=1` 与“提现申请发起成功”。
 - **整点快发（v3.0.1）**：提前 3 秒派发任务，预编码 `PreparedRequest`、多会话连接池、用 `withdrawDetails` 只读接口提前预热长连接，到点由线程 `sleep_until` 精确并发发射（支持 `hedge` 对冲与错峰 `hedge_gap`）；遇“频繁”用同一验证码按 `retry_delay_ms` 重试。

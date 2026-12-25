@@ -24,7 +24,7 @@ from astrbot.api.event import filter, AstrMessageEvent, MessageChain
 from astrbot.api.star import Context, Star
 from astrbot.api import logger
 
-VERSION = "3.0.2"
+VERSION = "3.0.3"
 
 # 提现请求到达服务器 = 整点后多少秒；5.0 = 整点后 5 秒开始发
 ARRIVE_AFTER = 5.0
@@ -2030,10 +2030,23 @@ class KuwoPlugin(Star):
         self._schedule_timeout(user_id)
         accounts = state.get('tmp_data', {}).get('accounts', [])
         user_data = await self._load_data(user_id)
-        auth_limit = user_data.get('auth_limit', 0)
+        auth_limit, auth_err = self._check_send_auth(user_data)
+        if auth_err:
+            self._update_state(user_id, menu='main', step=None)
+            yield event.plain_result(f"❌ {auth_err}\n" + await self._get_main_menu_text(user_id))
+            return
         phones_to_send, err = self._parse_phone_selection(text, accounts)
         if err:
             yield event.plain_result(err)
+            return
+        if auth_limit != -1 and len(phones_to_send) > auth_limit:
+            yield event.plain_result(f"❌ 您选择了 {len(phones_to_send)} 个账号，但剩余授权次数为 {auth_limit}，请减少选择数量。")
+            return
+        _all_accounts = user_data.get("accounts", [])
+        _eligible = _all_accounts[:auth_limit] if auth_limit != -1 else _all_accounts
+        _eligible_phones = {a.get("phone") for a in _eligible}
+        if any(p not in _eligible_phones for p in phones_to_send):
+            yield event.plain_result("❌ 所选账号不在当前授权范围内，请重新选择。")
             return
         if not phones_to_send:
             yield event.plain_result("❌ 未选择任何账号")
@@ -2377,24 +2390,44 @@ class KuwoPlugin(Star):
         except Exception as e:
             logger.error(f"预登录异常: {e}")
 
+    # ---------- 发码授权次数校验 ----------
+    @staticmethod
+    def _check_send_auth(user_data: dict):
+        """发验证码前校验授权次数（只校验不扣减，提现成功才扣）。返回 (auth_limit, 错误提示)。"""
+        try:
+            auth_limit = int(user_data.get('auth_limit', 0))
+        except Exception:
+            auth_limit = 0
+        if auth_limit == 0:
+            return auth_limit, "授权次数已用完，无法获取验证码"
+        if auth_limit < 0 and auth_limit != -1:
+            return auth_limit, "授权次数无效，无法获取验证码"
+        return auth_limit, None
+
     # ---------- 立即获取验证码：展示账号列表 ----------
     async def _do_send_code(self, user_id: str) -> str:
         logger.info(f"🟢 _do_send_code 被调用，用户 {user_id}")
         user_data = await self._load_data(user_id)
-        auth_limit = user_data.get('auth_limit', 0)
-        if auth_limit == 0:
-            logger.info(f"ℹ️ 用户 {user_id} 授权次数为0，仍允许发验证码（发码不扣授权，提现时才校验）")
+        auth_limit, auth_err = self._check_send_auth(user_data)
+        if auth_err:
+            logger.info(f"⏭️ 用户 {user_id} {auth_err}")
+            self._update_state(user_id, menu='main', step=None)
+            return f"❌ {auth_err}\n" + await self._get_main_menu_text(user_id)
         accounts = user_data.get("accounts", [])
         if not accounts:
             self._update_state(user_id, menu='main', step=None)
             return "❌ 您还没有绑定任何账号\n" + await self._get_main_menu_text(user_id)
+        eligible_accounts = accounts[:auth_limit] if auth_limit != -1 else accounts
+        if not eligible_accounts:
+            self._update_state(user_id, menu='main', step=None)
+            return "❌ 没有可用的授权账号，无法获取验证码\n" + await self._get_main_menu_text(user_id)
         try:
-            lines = [f"{idx+1}. {acc['phone']}" for idx, acc in enumerate(accounts)]
+            lines = [f"{idx+1}. {acc['phone']}" for idx, acc in enumerate(eligible_accounts)]
         except Exception as e:
             logger.error(f"构建账号列表时出错: {e}", exc_info=True)
             self._update_state(user_id, menu='main', step=None)
             return "❌ 账号数据格式异常，请重新绑定\n" + await self._get_main_menu_text(user_id)
-        self._update_state(user_id, step='waiting_send_select', tmp_data={'accounts': accounts})
+        self._update_state(user_id, step='waiting_send_select', tmp_data={'accounts': eligible_accounts})
         return "📨 请输入要发送验证码的账号序号（多个用逗号分隔），输入 all 发送全部，输入 0 返回：\n" + "\n".join(lines)
 
     # ---------- 核心提现 ----------
@@ -2638,10 +2671,12 @@ class KuwoPlugin(Star):
             if not accounts:
                 await self._send_result(user_id, "⚠️ 您还没有绑定账号，无法获取验证码。")
                 return
-            auth_limit = user_data.get('auth_limit', 0)
-            if auth_limit == 0:
-                logger.info(f"ℹ️ 用户 {user_id} 授权次数为0，仍执行定时发码（发码不扣授权）")
-            target_accounts = accounts[:auth_limit] if auth_limit > 0 else accounts
+            auth_limit, auth_err = self._check_send_auth(user_data)
+            if auth_err:
+                logger.info(f"⏭️ 用户 {user_id} {auth_err}，跳过定时发码")
+                await self._send_result(user_id, f"⚠️ {auth_err}。")
+                return
+            target_accounts = accounts[:auth_limit] if auth_limit != -1 else accounts
             seen, unique_accounts = set(), []
             for acc in target_accounts:
                 if acc['phone'] not in seen:
@@ -2726,9 +2761,9 @@ class KuwoPlugin(Star):
         accounts = user_data.get("accounts", [])
         if not accounts:
             return
-        auth_limit = user_data.get('auth_limit', 0)
-        if auth_limit == 0:
-            logger.info(f"⏭️ 用户 {user_id} 授权次数为0，跳过提现预登录")
+        auth_limit, auth_err = self._check_send_auth(user_data)
+        if auth_limit == 0 or (auth_limit < 0 and auth_limit != -1):
+            logger.info(f"⏭️ 用户 {user_id} {auth_err or '授权次数为0'}，跳过提现预登录")
             return
         target_accounts = accounts[:auth_limit] if auth_limit != -1 else accounts
 
@@ -2791,12 +2826,13 @@ class KuwoPlugin(Star):
             if _fresh:
                 user_data = _fresh
             accounts = user_data.get('accounts', [])
-            auth_limit = user_data.get('auth_limit', 0)
+            auth_limit, auth_err = self._check_send_auth(user_data)
             if not accounts:
                 return
-            if auth_limit == 0:
-                logger.info(f"ℹ️ 用户 {user_id} 授权次数为0，仍执行整点前发码（发码不扣授权）")
-            target = accounts[:auth_limit] if auth_limit > 0 else accounts
+            if auth_err:
+                logger.info(f"⏭️ 用户 {user_id} {auth_err}，跳过整点前发码")
+                return
+            target = accounts[:auth_limit] if auth_limit != -1 else accounts
             _job_latest = user_data.get('scheduled_job') or {}
             _last_exec = str(_job_latest.get('last_executed') or '')
             if _last_exec:
@@ -3376,11 +3412,13 @@ class KuwoPlugin(Star):
             all_phones = []
             for uid, udata in all_data.items():
                 accounts = udata.get('accounts', [])
-                auth_limit = udata.get('auth_limit', 0)
-                for acc in (accounts[:auth_limit] if auth_limit > 0 else accounts):
+                auth_limit, auth_err = self._check_send_auth(udata)
+                if auth_err:
+                    continue
+                for acc in (accounts[:auth_limit] if auth_limit != -1 else accounts):
                     all_phones.append({"phone": acc['phone'], "password": acc['password'], "uid": uid})
             if not all_phones:
-                yield event.plain_result("❌ 没有可发送验证码的账号（所有用户均未绑定账号）。")
+                yield event.plain_result("❌ 没有可发送验证码的账号（所有用户授权次数均为0/无效或无账号）。")
                 self._update_state(user_id, menu='admin', step=None)
                 yield event.plain_result(self._admin_menu())
                 return
@@ -3421,8 +3459,13 @@ class KuwoPlugin(Star):
             self._update_state(user_id, menu='admin', step=None)
             yield event.plain_result(self._admin_menu())
             return
-        auth_limit = all_data[target_uid].get('auth_limit', 0)
-        display_accounts = accounts[:auth_limit] if auth_limit > 0 else accounts
+        auth_limit, auth_err = self._check_send_auth(all_data[target_uid])
+        if auth_err:
+            yield event.plain_result(f"❌ 用户 {target_uid} {auth_err}。")
+            self._update_state(user_id, menu='admin', step=None)
+            yield event.plain_result(self._admin_menu())
+            return
+        display_accounts = accounts[:auth_limit] if auth_limit != -1 else accounts
         prompt = f"用户 {target_uid} 的账号列表：\n" + self._format_accounts_list(display_accounts) + \
                  "\n请输入要发送验证码的账号序号（多个用逗号分隔），输入 all 发送全部，输入 0 取消："
         self._update_state(user_id, step='admin_send_code_select_account',
@@ -3452,9 +3495,19 @@ class KuwoPlugin(Star):
             self._update_state(user_id, menu='admin', step=None)
             yield event.plain_result(self._admin_menu())
             return
+        all_data = await self._load_all_data()
+        auth_limit, auth_err = self._check_send_auth(all_data.get(target_uid, {}))
+        if auth_err:
+            yield event.plain_result(f"❌ 用户 {target_uid} {auth_err}。")
+            self._update_state(user_id, menu='admin', step=None)
+            yield event.plain_result(self._admin_menu())
+            return
         phones_to_send, err = self._parse_phone_selection(text, accounts)
         if err:
             yield event.plain_result(err)
+            return
+        if auth_limit != -1 and len(phones_to_send) > auth_limit:
+            yield event.plain_result(f"❌ 您选择了 {len(phones_to_send)} 个账号，但用户 {target_uid} 剩余授权次数为 {auth_limit}，请减少选择数量。")
             return
         if not phones_to_send:
             yield event.plain_result("❌ 未选择任何账号")
@@ -3594,7 +3647,7 @@ class KuwoPlugin(Star):
 
     # ---------- 生命周期 ----------
     async def initialize(self):
-        logger.info(f"🚀 酷我插件 v{VERSION} 正在初始化（同会话发码→确认 / 整点快发 / 发码不校验授权次数 / 自动迁移旧版数据）...")
+        logger.info(f"🚀 酷我插件 v{VERSION} 正在初始化（同会话发码→确认 / 整点快发 / 发码校验授权次数 / 自动迁移旧版数据）...")
         try:
             await self._migrate_legacy_data()
         except Exception as e:
