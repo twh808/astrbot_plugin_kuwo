@@ -9,9 +9,11 @@
 本插件旨在帮助用户高效管理酷我音乐账号的提现流程，通过自动化操作减少手动干预。主要特点：
 
 - **多账号支持**：一个 QQ 号可绑定多个酷我账号，并发提现。
-- **同一会话发码→确认（v3.0.0）**：登录后建立会话状态并落盘（`withdraw_sessions.json`），发码、缓存验证码、确认提现全程复用同一份 `loginUid/loginSid/appUid/cookies/verificationId/quotaId/q36`，不再在确认前重新登录；修复验证码仍在有效期却提示“已过期/校验失败”的问题。
+- **旧版数据自动迁移（v3.0.2）**：启动时自动从旧 KV 命名空间 `yourname/astrbot_plugin_kuwo`（旧 author=YourName）和早期 `data/kuwo_data.json` 迁移绑定账号、授权次数、提现记录与定时配置到新命名空间，并合并当前已绑定的账号；辅助文件统一迁到 `data/plugin_data/astrbot_plugin_kuwo/`。
+- **发码不校验授权次数（v3.0.1）**：授权次数为 0 也能正常发送验证码（发码免费、不扣授权）；只有提现成功才扣减授权次数。
+- **同一会话发码→确认（v3.0.1）**：登录后建立会话状态并落盘（`withdraw_sessions.json`），发码、缓存验证码、确认提现全程复用同一份 `loginUid/loginSid/appUid/cookies/verificationId/quotaId/q36`，不再在确认前重新登录；修复验证码仍在有效期却提示“已过期/校验失败”的问题。
 - **参数对齐真机 H5**：2 元档发码与确认统一 `quotaId=30002`、`type=tixian`，确认请求带 `appuid&appUid` 重复参数、`verificationId` 设备 ID、`platform=ios`、`source=kwplayer_ip_12.1.2.0_TJ.ipa` 等完整参数；响应同时认可 `status=1` 与“提现申请发起成功”。
-- **整点快发（v3.0.0）**：提前 3 秒派发任务，预编码 `PreparedRequest`、多会话连接池、用 `withdrawDetails` 只读接口提前预热长连接，到点由线程 `sleep_until` 精确并发发射（支持 `hedge` 对冲与错峰 `hedge_gap`）；遇“频繁”用同一验证码按 `retry_delay_ms` 重试。
+- **整点快发（v3.0.1）**：提前 3 秒派发任务，预编码 `PreparedRequest`、多会话连接池、用 `withdrawDetails` 只读接口提前预热长连接，到点由线程 `sleep_until` 精确并发发射（支持 `hedge` 对冲与错峰 `hedge_gap`）；遇“频繁”用同一验证码按 `retry_delay_ms` 重试。
 - **验证码时机更稳**：默认发码时间改为整点前约 100 秒（`20 58 ...`），本地缓存默认 300 秒；发送失败时自动识别 `quotaFlag=1`（名额已抢完）。
 - **验证码自动管理**：支持立即获取和定时获取验证码；支持 `sms_api` 短信接口或 adb 读取手机短信/通知/logcat，可选 `verifyBindPhone (apiv=7)` 预校验。
 - **灵活提现方式**：支持手动立即提现和定时自动提现（整点提现）。
@@ -98,7 +100,7 @@
 ### 2️⃣ 获取验证码
 
 - **推荐**：保持默认的整点前约 100 秒自动发码；配了 `sms_api` 或 `adb_read` 会自动取码并预校验，没配则在收到短信后直接回复 6 位验证码（多账号用 `1#123456&2#654321`）。
-- 验证码发一次即可，发送后会话状态会落盘（插件目录 `withdraw_sessions.json`），确认提现必须复用这一份会话，**不要**在酷我 App 里另发验证码。
+- 验证码发一次即可，发送后会话状态会落盘（`data/plugin_data/astrbot_plugin_kuwo/withdraw_sessions.json`，旧插件目录里的同名文件会自动迁移），确认提现必须复用这一份会话，**不要**在酷我 App 里另发验证码。
 
 ### 3️⃣ 提现
 

@@ -24,7 +24,7 @@ from astrbot.api.event import filter, AstrMessageEvent, MessageChain
 from astrbot.api.star import Context, Star
 from astrbot.api import logger
 
-VERSION = "3.0.0"
+VERSION = "3.0.2"
 
 # 提现请求到达服务器 = 整点后多少秒；5.0 = 整点后 5 秒开始发
 ARRIVE_AFTER = 5.0
@@ -77,11 +77,55 @@ SM_DEVICE_IDS_FRESH = {
 }
 USE_FRESH_DEVICE_PHONES = set()
 
-SM_DEVICE_MAP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sm_device_ids.json")
+PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _resolve_plugin_data_dir() -> str:
+    """AstrBot 建议把插件持久化数据放到 data/plugin_data/<插件目录名>/，更新插件时不会被覆盖。
+    非 AstrBot 环境（本地测试/仓库目录）退回插件目录下的 data/。"""
+    parent = os.path.dirname(PLUGIN_DIR)
+    if os.path.basename(parent).lower() == "plugins":
+        d = os.path.join(os.path.dirname(parent), "plugin_data", "astrbot_plugin_kuwo")
+    else:
+        d = os.path.join(PLUGIN_DIR, "data")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+
+DATA_DIR = _resolve_plugin_data_dir()
+
+
+def _migrate_aux_file(filename: str) -> str:
+    """把旧版放在插件目录里的辅助数据文件迁到持久化 data/plugin_data 目录（不覆盖已有新文件）。"""
+    old = os.path.join(PLUGIN_DIR, filename)
+    new = os.path.join(DATA_DIR, filename)
+    if os.path.abspath(old) != os.path.abspath(new) and os.path.exists(old) and not os.path.exists(new):
+        try:
+            shutil.copy2(old, new)
+            logger.info(f"📦 已迁移旧数据文件 {filename} → {DATA_DIR}")
+        except Exception as e:
+            logger.warning(f"迁移旧数据文件 {filename} 失败: {e}")
+    return new
+
+
+SM_DEVICE_MAP_FILE = _migrate_aux_file("sm_device_ids.json")
 # 用户的会话来源（QQ 的 unified_msg_origin）落盘，插件重启后定时任务依然能推送
-UMO_MAP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "umo_map.json")
+UMO_MAP_FILE = _migrate_aux_file("umo_map.json")
 # 提现会话状态落盘（同一会话：登录 → 发码 → 确认，验证码只发一次并复用）
-SESSION_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "withdraw_sessions.json")
+SESSION_STATE_FILE = _migrate_aux_file("withdraw_sessions.json")
+
+# v3.0.0 把 metadata.yaml 的 author 从 YourName 改成了 twh808，AstrBot 的 KV 是按
+# plugin_id（author/name）隔离的，导致旧版数据被留在 yourname/astrbot_plugin_kuwo 命名空间。
+LEGACY_PLUGIN_IDS = ("yourname/astrbot_plugin_kuwo",)
+MIGRATION_MARKER_KEY = "kuwo_data_migrated_from_yourname_v1"
+LEGACY_KUWO_DATA_FILES = list(dict.fromkeys([
+    os.path.join(PLUGIN_DIR, "data", "kuwo_data.json"),
+    os.path.join(PLUGIN_DIR, "kuwo_data.json"),
+    os.path.join(DATA_DIR, "kuwo_data.json"),
+]))
 
 
 def _normalize_device_id(value: str) -> str:
@@ -120,6 +164,94 @@ def sm_device_id_for(phone: str) -> str:
     if phone in USE_FRESH_DEVICE_PHONES:
         return _normalize_device_id(SM_DEVICE_IDS_FRESH.get(phone) or TRUSTED_SM_DEVICE_ID)
     return TRUSTED_SM_DEVICE_ID
+
+
+# ======================================================================
+# 0.0 旧版数据兼容（KV 命名空间 / 账号字段 / 早期文件存储）
+# ======================================================================
+def _parse_json_dict(raw) -> dict:
+    """把 KV / 文件读到的内容统一成 dict（兼容旧 AstrBot 把 dict 存成 JSON 字符串的情况）。"""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _split_legacy_account_text(text) -> dict:
+    s = str(text or '').strip()
+    if not s:
+        return {}
+    if '#' in s:
+        phone, password = s.split('#', 1)
+    else:
+        phone, password = s, ''
+    phone, password = phone.strip(), password.strip()
+    if not phone:
+        return {}
+    return {"phone": phone, "password": password}
+
+
+def _normalize_accounts_from_user(raw_user: dict) -> list:
+    """兼容旧版 accounts 的各种形态：list[dict] / dict{phone: password} / 单个 account/phone 字段。"""
+    raw_user = _parse_json_dict(raw_user)
+    raw_items = raw_user.get("accounts")
+    items = []
+    if isinstance(raw_items, dict):
+        for phone, val in raw_items.items():
+            if isinstance(val, dict):
+                d = dict(val)
+                d.setdefault("phone", phone)
+                items.append(d)
+            else:
+                items.append({"phone": str(phone), "password": str(val or "")})
+    elif isinstance(raw_items, list):
+        items = list(raw_items)
+    elif isinstance(raw_items, str):
+        for part in raw_items.replace("，", ",").replace("&", ",").replace(";", ",").split(","):
+            acc = _split_legacy_account_text(part)
+            if acc:
+                items.append(acc)
+    if not items:
+        # 远古文件版只有单个 account/phone 字段
+        for key in ("account", "phone", "mobile", "username"):
+            v = raw_user.get(key)
+            if isinstance(v, str) and v.strip():
+                acc = _split_legacy_account_text(v)
+                if acc and not acc.get("password"):
+                    acc["password"] = str(raw_user.get("password") or raw_user.get("pwd") or "").strip()
+                if acc:
+                    items.append(acc)
+                break
+    out = []
+    seen = set()
+    for item in items:
+        if isinstance(item, str):
+            item = _split_legacy_account_text(item)
+        if not isinstance(item, dict):
+            continue
+        phone = str(item.get("phone") or item.get("account") or item.get("username") or item.get("mobile") or "").strip()
+        if not phone:
+            parsed = _split_legacy_account_text(phone)
+            phone = parsed.get("phone", "")
+        if not phone:
+            continue
+        password = str(item.get("password") or item.get("pwd") or item.get("passwd") or "").strip()
+        if '#' in phone:
+            parsed = _split_legacy_account_text(phone)
+            phone, pwd2 = parsed.get("phone", phone), parsed.get("password", "")
+            if not password:
+                password = pwd2
+        if phone in seen:
+            # 同手机号保留密码非空的那条
+            for old in out:
+                if old.get("phone") == phone and not old.get("password") and password:
+                    old["password"] = password
+            continue
+        seen.add(phone)
+        out.append({"phone": phone, "password": password})
+    return out
 
 
 # ======================================================================
@@ -1117,6 +1249,200 @@ class KuwoPlugin(Star):
             "last_withdraw_log": None,
         }
 
+    def _normalize_user_data(self, raw, uid: str = None) -> dict:
+        """把旧版 user_data 补齐/规范到 v3 结构（账号字段、授权、cron、定时任务）。"""
+        raw = _parse_json_dict(raw)
+        defaults = self._get_default_user_data()
+        # 早期 KV 结构（无 cron/scheduled_job，带 withdraw_result）里 auth_limit=0 表示“无限制”
+        legacy_unlimited = (
+            raw.get("auth_limit") == 0
+            and "scheduled_job" not in raw
+            and "withdraw_scheduled_job" not in raw
+            and "cron" not in raw
+        )
+        ud = dict(raw)
+        ud["accounts"] = _normalize_accounts_from_user(raw)
+        al = ud.get("auth_limit")
+        try:
+            al = int(defaults["auth_limit"] if al is None or str(al).strip() == "" else al)
+        except Exception:
+            al = int(defaults["auth_limit"])
+        if legacy_unlimited and al == 0:
+            al = -1
+            logger.info(f"🔄 旧版用户 {uid or ''} 的 auth_limit=0（旧版语义为无限制）已迁移为 -1")
+        ud["auth_limit"] = al
+
+        if not isinstance(ud.get("daily_withdraw"), dict):
+            ud["daily_withdraw"] = {}
+        if not isinstance(ud.get("verification_codes"), dict):
+            ud["verification_codes"] = {}
+
+        old_verify_crons = {
+            "15 55 8,12,16,19 * * *", "15 57 8,12,16,19 * * *",
+            "12 55 8,12,16,19 * * *", "15 55 8,12,16,20 * * *", "15 57 8,12,16,20 * * *",
+        }
+        new_verify_cron = "20 58 8,12,16,19 * * *"
+        cron = ud.get("cron") or defaults["cron"]
+        if cron in old_verify_crons:
+            cron = new_verify_cron
+        ud["cron"] = cron
+
+        vjob = ud.get("scheduled_job") if isinstance(ud.get("scheduled_job"), dict) else {}
+        if not vjob.get("cron"):
+            vjob["cron"] = cron
+        if vjob.get("cron") in old_verify_crons:
+            vjob["cron"] = new_verify_cron
+        vjob.setdefault("enabled", True)
+        vjob.setdefault("last_executed", None)
+        ud["scheduled_job"] = vjob
+
+        wjob = ud.get("withdraw_scheduled_job") if isinstance(ud.get("withdraw_scheduled_job"), dict) else {}
+        if not wjob.get("cron"):
+            wjob["cron"] = defaults["withdraw_scheduled_job"]["cron"]
+        if wjob.get("cron") == "0 0 9,13,17,20 * * *":
+            wjob["cron"] = "0 0 0,9,13,17,20 * * *"
+        wjob.setdefault("enabled", True)
+        wjob.setdefault("last_executed", None)
+        ud["withdraw_scheduled_job"] = wjob
+        ud.setdefault("last_withdraw_log", None)
+        return ud
+
+    def _merge_legacy_user_data(self, current: dict, legacy: dict) -> dict:
+        """新命名空间已有该用户时与旧数据合并：账号按手机号去重补齐；若新记录还是刚重建的空壳，
+        则授权次数/定时配置/提现记录以旧数据为准。"""
+        current = self._normalize_user_data(current)
+        legacy = self._normalize_user_data(legacy)
+        merged = dict(current)
+        accounts = {a["phone"]: dict(a) for a in current.get("accounts", []) if a.get("phone")}
+        for acc in legacy.get("accounts", []):
+            phone = acc.get("phone")
+            if not phone:
+                continue
+            if phone not in accounts:
+                accounts[phone] = dict(acc)
+            elif not accounts[phone].get("password") and acc.get("password"):
+                accounts[phone]["password"] = acc["password"]
+        merged["accounts"] = list(accounts.values())
+        fresh_current = (
+            not current.get("daily_withdraw")
+            and not current.get("verification_codes")
+            and not current.get("last_withdraw_log")
+        )
+        for key in ("auth_limit", "daily_withdraw", "verification_codes", "cron",
+                    "scheduled_job", "withdraw_scheduled_job", "last_withdraw_log"):
+            if key in legacy and (fresh_current or key not in merged):
+                merged[key] = legacy[key]
+        return merged
+
+    async def _migrate_legacy_data(self):
+        """把旧版数据迁移到 v3.0 的 KV 命名空间与新字段结构。
+        来源 1：旧 metadata author=YourName 时 AstrBot KV 的 plugin_id='yourname/astrbot_plugin_kuwo'
+        来源 2：更早期文件版 data/kuwo_data.json（{uid: {account/...}}）"""
+        current_pid = getattr(self, "plugin_id", "twh808/astrbot_plugin_kuwo")
+        marker = await self._retry_db_call(self.get_kv_data, MIGRATION_MARKER_KEY, False)
+        if marker:
+            return
+        logger.info("📦 检查是否存在旧版酷我插件数据...")
+        old_users = {}
+        kv_users = {}
+        old_source = ""
+        old_handled = True
+
+        # 1) 旧 plugin_id 的 AstrBot KV 命名空间
+        try:
+            from astrbot.core import sp as _astrbot_sp  # type: ignore
+        except Exception:
+            _astrbot_sp = None
+        if _astrbot_sp is None:
+            logger.warning("⚠️ 无法导入 astrbot.core.sp，暂时无法检查旧版 KV 命名空间")
+            old_handled = False
+        else:
+            for old_pid in LEGACY_PLUGIN_IDS:
+                if old_pid == current_pid:
+                    continue
+                try:
+                    raw_old = await _astrbot_sp.get_async("plugin", old_pid, "kuwo_data", None)
+                except Exception as e:
+                    logger.warning(f"读取旧版数据空间 {old_pid} 失败: {e}")
+                    old_handled = False
+                    continue
+                parsed = _parse_json_dict(raw_old)
+                if parsed:
+                    kv_users.update({str(k): v for k, v in parsed.items()})
+                    old_source = old_pid
+                    logger.info(f"📦 发现旧版数据空间 {old_pid}，用户数 {len(parsed)}")
+                    break
+
+        # 2) 更早期文件版 data/kuwo_data.json
+        file_users = {}
+        file_paths_ok = []
+        for path in LEGACY_KUWO_DATA_FILES:
+            if not os.path.exists(path):
+                continue
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    parsed = _parse_json_dict(json.load(f))
+                if parsed:
+                    file_users.update({str(k): v for k, v in parsed.items()})
+                    file_paths_ok.append(path)
+                    logger.info(f"📦 发现旧版数据文件 {path}，用户数 {len(parsed)}")
+            except Exception as e:
+                logger.warning(f"读取旧版数据文件 {path} 失败: {e}")
+        if file_users:
+            old_users.update(file_users)
+            old_source = old_source or "data/kuwo_data.json"
+        # KV 命名空间里的数据比远古文件更新，同名用户以 KV 为准
+        old_users.update(kv_users)
+
+        if not old_users:
+            if old_handled:
+                await self._retry_db_call(self.put_kv_data, MIGRATION_MARKER_KEY, True)
+                logger.info("ℹ️ 未发现旧版数据，跳过迁移")
+            return
+
+        async with self._db_lock:
+            all_data = await self._load_all_data_unlocked()
+            if not isinstance(all_data, dict):
+                all_data = {}
+            added_users = 0
+            merged_users = 0
+            for uid, raw_ud in old_users.items():
+                uid = str(uid)
+                if not isinstance(raw_ud, (dict, str)):
+                    continue
+                if isinstance(raw_ud, str):
+                    try:
+                        raw_ud = json.loads(raw_ud)
+                    except Exception:
+                        continue
+                    if not isinstance(raw_ud, dict):
+                        continue
+                legacy_ud = self._normalize_user_data(raw_ud, uid)
+                if uid not in all_data:
+                    all_data[uid] = legacy_ud
+                    added_users += 1
+                else:
+                    merged = self._merge_legacy_user_data(all_data[uid], legacy_ud)
+                    if merged != all_data[uid]:
+                        all_data[uid] = merged
+                        merged_users += 1
+            await self._save_all_data_unlocked(all_data)
+
+        for path in file_paths_ok:
+            try:
+                os.replace(path, path + ".migrated.bak")
+            except Exception as e:
+                logger.warning(f"备份旧版数据文件失败 {path}: {e}")
+        if old_handled:
+            await self._retry_db_call(self.put_kv_data, MIGRATION_MARKER_KEY, True)
+            logger.info(
+                f"✅ 旧版数据迁移完成（来源 {old_source or '旧数据'}）：新增用户 {added_users} 个，合并已有用户 {merged_users} 个"
+            )
+        else:
+            logger.warning(
+                f"⚠️ 已先迁移可读取的旧数据（新增 {added_users} 个，合并 {merged_users} 个），旧版 KV 读取失败，下次启动会重试"
+            )
+
     async def _load_data(self, user_id: str) -> dict:
         async with self._db_lock:
             all_data = await self._load_all_data_unlocked()
@@ -1709,9 +2035,6 @@ class KuwoPlugin(Star):
         if err:
             yield event.plain_result(err)
             return
-        if auth_limit != -1 and len(phones_to_send) > auth_limit:
-            yield event.plain_result(f"❌ 您选择了 {len(phones_to_send)} 个账号，但剩余授权次数为 {auth_limit}，请减少选择数量。")
-            return
         if not phones_to_send:
             yield event.plain_result("❌ 未选择任何账号")
             self._update_state(user_id, menu='verify', step=None)
@@ -2060,8 +2383,7 @@ class KuwoPlugin(Star):
         user_data = await self._load_data(user_id)
         auth_limit = user_data.get('auth_limit', 0)
         if auth_limit == 0:
-            self._update_state(user_id, menu='main', step=None)
-            return "❌ 授权次数已用完，无法获取验证码\n" + await self._get_main_menu_text(user_id)
+            logger.info(f"ℹ️ 用户 {user_id} 授权次数为0，仍允许发验证码（发码不扣授权，提现时才校验）")
         accounts = user_data.get("accounts", [])
         if not accounts:
             self._update_state(user_id, menu='main', step=None)
@@ -2318,9 +2640,8 @@ class KuwoPlugin(Star):
                 return
             auth_limit = user_data.get('auth_limit', 0)
             if auth_limit == 0:
-                await self._send_result(user_id, "⚠️ 授权次数已用完，无法获取验证码。")
-                return
-            target_accounts = accounts[:auth_limit] if auth_limit != -1 else accounts
+                logger.info(f"ℹ️ 用户 {user_id} 授权次数为0，仍执行定时发码（发码不扣授权）")
+            target_accounts = accounts[:auth_limit] if auth_limit > 0 else accounts
             seen, unique_accounts = set(), []
             for acc in target_accounts:
                 if acc['phone'] not in seen:
@@ -2465,11 +2786,26 @@ class KuwoPlugin(Star):
     # ---------- 整点前自动发码（场前约 90~130 秒）----------
     async def _auto_send_codes_before_withdraw(self, user_id: str, user_data: dict):
         try:
+            # 重新读一份最新数据：调度器快照可能早于刚完成的验证码定时任务
+            _fresh = await self._load_data(user_id)
+            if _fresh:
+                user_data = _fresh
             accounts = user_data.get('accounts', [])
             auth_limit = user_data.get('auth_limit', 0)
-            if auth_limit == 0 or not accounts:
+            if not accounts:
                 return
-            target = accounts[:auth_limit] if auth_limit != -1 else accounts
+            if auth_limit == 0:
+                logger.info(f"ℹ️ 用户 {user_id} 授权次数为0，仍执行整点前发码（发码不扣授权）")
+            target = accounts[:auth_limit] if auth_limit > 0 else accounts
+            _job_latest = user_data.get('scheduled_job') or {}
+            _last_exec = str(_job_latest.get('last_executed') or '')
+            if _last_exec:
+                try:
+                    if (datetime.now() - datetime.strptime(_last_exec, '%Y-%m-%d %H:%M:%S')).total_seconds() < 30:
+                        logger.info(f"📨 用户 {user_id} 验证码定时任务刚执行过，跳过整点前重复发码")
+                        return
+                except Exception:
+                    pass
             _now = time.time()
             # 5 分钟内已经发过码（定时任务刚跑过/手动刚发）就不要再发，避免覆盖还在有效期内的码
             for a in target:
@@ -3041,12 +3377,10 @@ class KuwoPlugin(Star):
             for uid, udata in all_data.items():
                 accounts = udata.get('accounts', [])
                 auth_limit = udata.get('auth_limit', 0)
-                if auth_limit == 0:
-                    continue
-                for acc in (accounts[:auth_limit] if auth_limit != -1 else accounts):
+                for acc in (accounts[:auth_limit] if auth_limit > 0 else accounts):
                     all_phones.append({"phone": acc['phone'], "password": acc['password'], "uid": uid})
             if not all_phones:
-                yield event.plain_result("❌ 没有可发送验证码的账号（所有用户授权次数均为0或无账号）。")
+                yield event.plain_result("❌ 没有可发送验证码的账号（所有用户均未绑定账号）。")
                 self._update_state(user_id, menu='admin', step=None)
                 yield event.plain_result(self._admin_menu())
                 return
@@ -3088,12 +3422,7 @@ class KuwoPlugin(Star):
             yield event.plain_result(self._admin_menu())
             return
         auth_limit = all_data[target_uid].get('auth_limit', 0)
-        if auth_limit == 0:
-            yield event.plain_result(f"❌ 用户 {target_uid} 的授权次数为0，无法发送验证码。")
-            self._update_state(user_id, menu='admin', step=None)
-            yield event.plain_result(self._admin_menu())
-            return
-        display_accounts = accounts[:auth_limit] if auth_limit != -1 else accounts
+        display_accounts = accounts[:auth_limit] if auth_limit > 0 else accounts
         prompt = f"用户 {target_uid} 的账号列表：\n" + self._format_accounts_list(display_accounts) + \
                  "\n请输入要发送验证码的账号序号（多个用逗号分隔），输入 all 发送全部，输入 0 取消："
         self._update_state(user_id, step='admin_send_code_select_account',
@@ -3265,40 +3594,19 @@ class KuwoPlugin(Star):
 
     # ---------- 生命周期 ----------
     async def initialize(self):
-        logger.info("🚀 酷我插件正在初始化...")
+        logger.info(f"🚀 酷我插件 v{VERSION} 正在初始化（同会话发码→确认 / 整点快发 / 发码不校验授权次数 / 自动迁移旧版数据）...")
+        try:
+            await self._migrate_legacy_data()
+        except Exception as e:
+            logger.error(f"⚠️ 旧版数据迁移异常（不影响插件启动，下次启动会重试）: {e}", exc_info=True)
         all_data = await self._load_all_data()
         updated = False
-        old_cron = "0 0 9,13,17,20 * * *"
-        new_cron = "0 0 0,9,13,17,20 * * *"
-        for user_id, user_data in all_data.items():
-            if "accounts" in user_data and len(user_data["accounts"]) > 1:
-                unique_dict = {a["phone"]: a for a in user_data["accounts"] if a.get("phone")}
-                if len(unique_dict) < len(user_data["accounts"]):
-                    user_data["accounts"] = list(unique_dict.values())
-                    updated = True
-            if "scheduled_job" not in user_data:
-                user_data["scheduled_job"] = {"cron": self.verification_cron, "enabled": True, "last_executed": None}
+        for user_id, user_data in list(all_data.items()):
+            normalized = self._normalize_user_data(user_data, user_id)
+            if normalized != user_data:
+                all_data[user_id] = normalized
                 updated = True
-            _old_verify_crons = {
-                "15 55 8,12,16,19 * * *", "15 57 8,12,16,19 * * *", "12 55 8,12,16,19 * * *",
-                "15 55 8,12,16,20 * * *", "15 57 8,12,16,20 * * *",
-            }
-            _vjob = user_data.get("scheduled_job") or {}
-            if _vjob.get("cron") in _old_verify_crons:
-                _vjob["cron"] = "20 58 8,12,16,19 * * *"
-                updated = True
-                logger.info(f"🔄 已更新用户 {user_id} 的验证码Cron为 20 58 8,12,16,19 * * *")
-            if "withdraw_scheduled_job" not in user_data:
-                user_data["withdraw_scheduled_job"] = {"cron": self.default_withdraw_cron, "enabled": True, "last_executed": None}
-                updated = True
-            wjob = user_data.get("withdraw_scheduled_job", {})
-            if wjob.get("cron") == old_cron:
-                wjob["cron"] = new_cron
-                updated = True
-                logger.info(f"🔄 已更新用户 {user_id} 的提现Cron为 {new_cron}")
-            if "last_withdraw_log" not in user_data:
-                user_data["last_withdraw_log"] = None
-                updated = True
+                logger.info(f"🔄 已迁移/规范化用户 {user_id} 的旧版数据结构")
         if updated:
             await self._save_all_data(all_data)
             logger.info("✅ 数据迁移完成")

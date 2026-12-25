@@ -1,6 +1,6 @@
 name: astrbot_plugin_kuwo
 display_name: 酷我音乐管理
-version: "3.0.0"
+version: "3.0.2"
 desc: 酷我音乐账号绑定、验证码、提现（同一会话发码→确认 / 整点快发 / 数美设备ID）
 short_desc: 酷我音乐管理（同会话验证码+整点快发）
 author: twh808
