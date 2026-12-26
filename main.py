@@ -24,7 +24,7 @@ from astrbot.api.event import filter, AstrMessageEvent, MessageChain
 from astrbot.api.star import Context, Star
 from astrbot.api import logger
 
-VERSION = "3.0.3"
+VERSION = "3.0.4"
 
 # 提现请求到达服务器 = 整点后多少秒；5.0 = 整点后 5 秒开始发
 ARRIVE_AFTER = 5.0
@@ -40,7 +40,8 @@ WARM_URL = SIGN_BASE + '/v1/withdrawDetails'      # 只读小接口，用来提�
 VERIFY_CODE_URL = SIGN_BASE + '/v1/verifyBindPhone'  # 提现弹窗输完码先做一次校验（apiv=7）
 LOGIN_URL = 'http://ar.i.kuwo.cn/US_NEW/kuwo/login_kw'
 
-DEFAULT_QUOTA_ID = '30002'  # 2 元档
+DEFAULT_QUOTA_ID = '30002'  # 2 元提现档（确认提现 getWithdraw 用）
+DEFAULT_SEND_QUOTA_ID = '60004'  # 发码专用盲盒档：只负责下发短信，不校验 2 元提现名额
 DEFAULT_Q36 = 'a9441d902f38da7d2d25bf1f10001a319907'
 # 旧脚本里已验证能过数美风控的 89 字符设备 ID（B+base64 形态，原值，发参前 quote 一次）
 TRUSTED_SM_DEVICE_ID = (
@@ -518,8 +519,11 @@ def login_kuwo(username, password):
         return None
 
 
-def build_session_state(phone, info, raw_sm, quota_id, q36):
+def build_session_state(phone, info, raw_sm, quota_id, q36, send_quota_id=None, send_type=None):
     raw_sm = _normalize_device_id(raw_sm) or TRUSTED_SM_DEVICE_ID
+    _sq = str(send_quota_id or DEFAULT_SEND_QUOTA_ID).strip() or DEFAULT_SEND_QUOTA_ID
+    _stype = 'blindBox' if _sq == DEFAULT_SEND_QUOTA_ID else (
+        str(send_type or 'tixian').strip() or 'tixian')
     return {
         'version': VERSION,
         'phone': str(phone),
@@ -530,7 +534,10 @@ def build_session_state(phone, info, raw_sm, quota_id, q36):
         'encryptedPhone': encrypt_phone(phone),
         'verificationIdRaw': raw_sm,
         'verificationIdParam': quote(raw_sm, safe=''),
+        # quotaId 是提现确认档位（30002）；发码单独走 sendQuotaId（60004/blindBox）
         'quotaId': str(quota_id or DEFAULT_QUOTA_ID),
+        'sendQuotaId': _sq,
+        'sendType': _stype,
         'q36': str(q36 or DEFAULT_Q36),
         'cookies': info.get('cookies') or {},
         'code': None,
@@ -628,53 +635,102 @@ def confirm_headers(ua='ios'):
     return headers
 
 
-def send_code_request(session, st, send_type='tixian', bind_device=False):
+def _build_send_code_params(st, quota_id, send_type=None):
+    """构造 sendCode 参数。60004/盲盒档沿用旧版已验证能下发短信的参数，与提现档 30002 解耦。"""
+    qid = str(quota_id or DEFAULT_SEND_QUOTA_ID).strip() or DEFAULT_SEND_QUOTA_ID
+    if qid == DEFAULT_SEND_QUOTA_ID:
+        stype = 'blindBox'
+        params = {
+            'loginUid': st['loginUid'],
+            'loginSid': st['loginSid'],
+            'mobile': st['encryptedPhone'],
+            'appuid': st['appUid'],
+            'apiv': '9',
+            'terminal': '1',
+            'quotaId': qid,
+            'type': stype,
+        }
+    else:
+        stype = str(send_type or 'tixian').strip() or 'tixian'
+        params = {
+            'loginUid': st['loginUid'],
+            'loginSid': st['loginSid'],
+            'mobile': st['encryptedPhone'],
+            'appuid': st['appUid'],
+            'appUid': st['appUid'],
+            'apiv': '9',
+            'terminal': '1',
+            'quotaId': qid,
+            'type': stype,
+            'q36': st.get('q36') or DEFAULT_Q36,
+        }
+    return params, qid, stype
+
+
+def send_code_request(session, st, send_type=None, bind_device=False, quota_id=None):
     """发送一次提现验证码。返回 (ok, combined, quota_exhausted)，不改动 state。
 
-    参数严格按 H5 提现页 nodeCode 弹窗 + CommonParamsHandler 的实际请求：
-      loginUid/loginSid/mobile/appuid/appUid/apiv=9/terminal=1/quotaId/type + q36
-    普通提现档位的 type 是 "tixian"（app 代码 T.type || "tixian"），不是拆红包的 "blindBox"。
+    重要：发码档位与提现档位是分开的。
+      - 默认用 60004/盲盒档发短信（不校验 2 元提现名额，整点前也能稳定下发）；
+      - 提现确认仍用 30002（build_confirm_params 的 quotaId/kwtxid）。
+    若当前档位被服务端以「提现额度不足/quotaFlag=1」拦下、没有真正下发短信，
+    自动切换另一档（60004 ↔ 30002）重试，避免整点前发码全部被挡导致收不到短信。
     """
-    params = {
-        'loginUid': st['loginUid'],
-        'loginSid': st['loginSid'],
-        'mobile': st['encryptedPhone'],
-        'appuid': st['appUid'],
-        'appUid': st['appUid'],
-        'apiv': '9',
-        'terminal': '1',
-        'quotaId': st['quotaId'],
-        'type': send_type or '',
-        'q36': st['q36'],
-    }
-    if bind_device:
-        params['verificationId'] = st['verificationIdParam']
+    primary_q = str(quota_id or st.get('sendQuotaId') or DEFAULT_SEND_QUOTA_ID).strip() or DEFAULT_SEND_QUOTA_ID
+    if primary_q == DEFAULT_SEND_QUOTA_ID:
+        primary_t = 'blindBox'
+    else:
+        primary_t = str(send_type if send_type is not None else (st.get('sendType') or 'tixian')).strip() or 'tixian'
 
-    def once(p):
+    variants = [(primary_q, primary_t)]
+    for _q in (DEFAULT_SEND_QUOTA_ID, DEFAULT_QUOTA_ID):
+        if _q not in [v[0] for v in variants]:
+            variants.append((_q, 'blindBox' if _q == DEFAULT_SEND_QUOTA_ID else 'tixian'))
+
+    def once(params, qid, stype, with_vid=False):
+        if with_vid:
+            params['verificationId'] = st['verificationIdParam']
         t0 = time.time()
-        resp = session.get(SEND_CODE_URL, headers=SEND_HEADERS, params=p, timeout=12, verify=False)
+        resp = session.get(SEND_CODE_URL, headers=SEND_HEADERS, params=params, timeout=12, verify=False)
         ms = (time.time() - t0) * 1000
         data = parse_json(resp)
         msg, text, desc, code = summarize(data)
         combined = f'{msg}|{text}|{desc}'
         status = data_field(data, 'status')
         quota_flag = data_field(data, 'quotaFlag')
+        _quota_block = str(quota_flag) == '1' or ('提现额度不足' in combined) or (
+            '额度不足' in combined and '发送成功' not in combined)
         ok = (str(status) == '1') or ('发送成功' in combined) or (
             str(msg).strip().lower() in ('success', '成功') and str(code) == '200')
-        quota_exhausted = str(quota_flag) == '1'
-        if quota_exhausted:
+        if _quota_block:
             ok = False
-        logger.info(f"📨 发码 HTTP {resp.status_code} {ms:.0f}ms | status={status} quotaFlag={quota_flag} code={code} | {combined[:200]}")
-        if quota_exhausted:
-            logger.warning("⚠️ 提现额度不足（quotaFlag=1）：本时段名额已抢完，等刷新")
-        return ok, combined, quota_exhausted
+        logger.info(
+            f"📨 发码 HTTP {resp.status_code} {ms:.0f}ms | quota={qid}/{stype} | "
+            f"status={status} quotaFlag={quota_flag} code={code} | {combined[:200]}"
+        )
+        return ok, combined, _quota_block
 
-    ok, combined, quota_exhausted = once(params)
-    if not ok and not quota_exhausted and bind_device:
-        logger.info("⚠️ 带 verificationId 发码未成功，去掉该参数再发一次（同一会话）")
-        params.pop('verificationId', None)
-        ok, combined, quota_exhausted = once(params)
-    return ok, combined, quota_exhausted
+    last_ok, last_combined, last_quota = False, '', False
+    for idx, (qid, stype) in enumerate(variants):
+        params, qid, stype = _build_send_code_params(st, qid, stype)
+        ok, combined, quota_block = once(params, qid, stype, with_vid=bind_device)
+        if not ok and not quota_block and bind_device:
+            logger.info("⚠️ 带 verificationId 发码未成功，去掉该参数再发一次（同一会话）")
+            params.pop('verificationId', None)
+            ok, combined, quota_block = once(params, qid, stype, with_vid=False)
+        if ok:
+            return True, combined, False
+        last_ok, last_combined, last_quota = ok, combined, quota_block
+        if idx < len(variants) - 1:
+            if not quota_block:
+                break
+            logger.warning(
+                f"⚠️ 发码档位 {qid}/{stype} 未下发短信（{combined[:80]}），"
+                f"自动切换 {variants[idx + 1][0]} 档重试"
+            )
+    if last_quota:
+        logger.warning("⚠️ 所有发码档位均提示提现额度不足（quotaFlag=1），本次没有短信下发")
+    return last_ok, last_combined, last_quota
 
 
 def verify_code_request(session, st, code):
@@ -1117,14 +1173,18 @@ class KuwoPlugin(Star):
         self.timeout = self.config.get('timeout', 300)
         self.max_retries = self.config.get('max_retries', 3)
         self.retry_delay_ms = int(self.config.get('retry_delay_ms', 4000))
-        # 发码档位与提现档位保持一致（默认 30002 2元档）；旧配置里的 60004 盲盒档自动迁回 30002，
-        # 否则发码和确认的 quotaId/type 对不上（验证码会提示已过期/校验失败）
-        _qi = str(self.config.get('quota_id') or DEFAULT_QUOTA_ID).strip() or DEFAULT_QUOTA_ID
-        if _qi == '60004':
-            logger.warning("⚠️ quota_id=60004(盲盒档) 与 2 元提现档 30002 不一致，已自动改用 30002")
-            _qi = DEFAULT_QUOTA_ID
+        # 发码档位与提现确认档位解耦：
+        #   - quota_id 控制 sendCode 发码，默认 60004（盲盒档，只负责下发短信，不校验提现名额）；
+        #   - kwtxid 固定给提现确认 getWithdraw 用 30002。
+        # 旧版 v3.0.0~v3.0.3 把默认配置写成 30002，这里自动回落 60004，避免整点前发码被「提现额度不足」挡住。
+        _qi = str(self.config.get('quota_id') or DEFAULT_SEND_QUOTA_ID).strip() or DEFAULT_SEND_QUOTA_ID
+        if _qi == DEFAULT_QUOTA_ID:
+            _qi = DEFAULT_SEND_QUOTA_ID
         self.quota_id = _qi
-        self.send_type = str(self.config.get('send_type') or ('blindBox' if self.quota_id == '60004' else 'tixian')).strip() or 'tixian'
+        if self.quota_id == DEFAULT_SEND_QUOTA_ID:
+            self.send_type = 'blindBox'
+        else:
+            self.send_type = str(self.config.get('send_type') or 'tixian').strip() or 'tixian'
         self.retry_on_expired = bool(self.config.get('retry_on_expired', False))
         try:
             self.hedge = max(1, min(8, int(self.config.get('hedge') if self.config.get('hedge') is not None else DEFAULT_HEDGE)))
@@ -1641,7 +1701,7 @@ class KuwoPlugin(Star):
             if not info:
                 return (phone, "登录失败", False, None)
             raw_sm = self._verification_raw_for(phone)
-            st = build_session_state(phone, info, raw_sm, self.quota_id, self.q36)
+            st = build_session_state(phone, info, raw_sm, self.kwtxid, self.q36, self.quota_id, self.send_type)
             if check_today and check_withdraw_today(st['loginUid'], st['loginSid'], self._get_effective_today_str()):
                 return (phone, "今日已提现，跳过", False, None)
             t0 = time.time()
@@ -1656,7 +1716,7 @@ class KuwoPlugin(Star):
             if user_id is not None:
                 save_session_state(user_id, phone, st)
             self._verification_id_mem[phone] = {"vid": raw_sm, "expire": time.time() + 600, "ts": time.time()}
-            msg = f"验证码已发送（{st['quotaId']}/{self.send_type}）"
+            msg = f"验证码已发送（发码 {st.get('sendQuotaId', self.quota_id)}/{st.get('sendType', self.send_type)}）"
             code = None
             if self.sms_api:
                 # 只认这次发码之后收到的短信，避免把上一场的旧码配给本场会话
@@ -2384,7 +2444,7 @@ class KuwoPlugin(Star):
             if not info:
                 logger.warning(f"⚠️ 登录失败: {phone}")
                 return
-            st = build_session_state(phone, info, self._verification_raw_for(phone), self.quota_id, self.q36)
+            st = build_session_state(phone, info, self._verification_raw_for(phone), self.kwtxid, self.q36, self.quota_id, self.send_type)
             save_session_state(user_id, phone, st)
             logger.info(f"✅ 提现会话已建立并落盘: {phone}")
         except Exception as e:
@@ -2488,7 +2548,7 @@ class KuwoPlugin(Star):
                 if not info:
                     extra_results.append((phone, "登录失败（无会话）", False))
                     continue
-                st = build_session_state(phone, info, self._verification_raw_for(phone), self.quota_id, self.q36)
+                st = build_session_state(phone, info, self._verification_raw_for(phone), self.kwtxid, self.q36, self.quota_id, self.send_type)
                 save_session_state(user_id, phone, st)
                 states[phone] = st
             ci = codes[phone]
@@ -2779,7 +2839,7 @@ class KuwoPlugin(Star):
                     if not info:
                         logger.warning(f"⚠️ 提现预登录失败: {phone}")
                         return
-                    st = build_session_state(phone, info, self._verification_raw_for(phone), self.quota_id, self.q36)
+                    st = build_session_state(phone, info, self._verification_raw_for(phone), self.kwtxid, self.q36, self.quota_id, self.send_type)
                     save_session_state(user_id, phone, st)
                     logger.info(f"⚡ 提现会话已建立: {phone}")
                 else:

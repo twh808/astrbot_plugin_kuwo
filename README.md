@@ -12,7 +12,8 @@
 - **旧版数据自动迁移（v3.0.2）**：启动时自动从旧 KV 命名空间 `yourname/astrbot_plugin_kuwo`（旧 author=YourName）和早期 `data/kuwo_data.json` 迁移绑定账号、授权次数、提现记录与定时配置到新命名空间，并合并当前已绑定的账号；辅助文件统一迁到 `data/plugin_data/astrbot_plugin_kuwo/`。
 - **发码校验授权次数（v3.0.3）**：发送验证码前校验授权次数（只校验不扣减，提现成功才扣授权）；授权次数为 0 无法发码，需要先到「酷我管理 → 修改授权次数」增加次数。`-1` 表示无限制，`>0` 时只对授权范围内的账号发码。
 - **同一会话发码→确认（v3.0.1）**：登录后建立会话状态并落盘（`withdraw_sessions.json`），发码、缓存验证码、确认提现全程复用同一份 `loginUid/loginSid/appUid/cookies/verificationId/quotaId/q36`，不再在确认前重新登录；修复验证码仍在有效期却提示“已过期/校验失败”的问题。
-- **参数对齐真机 H5**：2 元档发码与确认统一 `quotaId=30002`、`type=tixian`，确认请求带 `appuid&appUid` 重复参数、`verificationId` 设备 ID、`platform=ios`、`source=kwplayer_ip_12.1.2.0_TJ.ipa` 等完整参数；响应同时认可 `status=1` 与“提现申请发起成功”。
+- **发码与提现档位解耦（v3.0.4）**：发码改用 `quota_id=60004`（盲盒档，`type=blindBox`，只负责下发短信、不校验 2 元提现名额），提现确认仍用 `kwtxid=30002`；整点前 `quota_id=60004` 被提示额度不足时自动回退 `30002` 重试，反之亦然，避免日志出现 `quotaFlag=1 | 提现额度不足` 却始终收不到短信。
+- **参数对齐真机 H5**：提现确认（`getWithdraw`）使用 `quotaId=30002`、重复 `appuid&appUid`、`verificationId` 设备 ID、`platform=ios`、`source=kwplayer_ip_12.1.2.0_TJ.ipa` 等完整参数；响应同时认可 `status=1` 与“提现申请发起成功”。
 - **整点快发（v3.0.1）**：提前 3 秒派发任务，预编码 `PreparedRequest`、多会话连接池、用 `withdrawDetails` 只读接口提前预热长连接，到点由线程 `sleep_until` 精确并发发射（支持 `hedge` 对冲与错峰 `hedge_gap`）；遇“频繁”用同一验证码按 `retry_delay_ms` 重试。
 - **验证码时机更稳**：默认发码时间改为整点前约 100 秒（`20 58 ...`），本地缓存默认 300 秒；发送失败时自动识别 `quotaFlag=1`（名额已抢完）。
 - **验证码自动管理**：支持立即获取和定时获取验证码；支持 `sms_api` 短信接口或 adb 读取手机短信/通知/logcat，可选 `verifyBindPhone (apiv=7)` 预校验。
@@ -70,9 +71,9 @@
 | `default_withdraw_cron` | string | `"0 0 0,9,13,17,20 * * *"` | 默认整点提现的 cron 表达式 |
 | `verification_id` | string | （内置可信设备 ID） | 数美 `verificationId` 原始 base64 值；旧配置被多次 URL 编码的写法会自动还原 |
 | `q36` | string | （内置） | 设备指纹，发码与提现共用 |
-| `kwtxid` | string | `"30002"` | 提现档位配额 ID（2 元档） |
-| `quota_id` | string | `"30002"` | 发码配额 ID，需与 `kwtxid` 一致；旧配置的 `60004` 会自动迁回 `30002` |
-| `send_type` | string | `"tixian"` | 发码 `type` 参数（普通提现档位为 `tixian`，不是 `blindBox`） |
+| `kwtxid` | string | `"30002"` | 提现确认档位配额 ID（2 元档，`getWithdraw` 用） |
+| `quota_id` | string | `"60004"` | 发码配额 ID（盲盒档，只发短信）；旧配置 `30002` 会自动回落 `60004`，发码失败时自动在 `60004`↔`30002` 间回退 |
+| `send_type` | string | `"blindBox"` | 发码 `type` 参数（`60004` 固定 `blindBox`；其他自定义档位才用 `tixian`） |
 | `retry_on_expired` | bool | `false` | 验证码提示过期/失效时用同码原样重试（不重发码、不重新登录） |
 | `hedge` | int | `1` | 整点每个账号的并发/对冲请求数（1~8） |
 | `hedge_gap` | float | `0.05` | 对冲请求错峰间隔（秒） |

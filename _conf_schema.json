@@ -30,22 +30,22 @@
         "hint": "发码与提现接口共用"
     },
     "kwtxid": {
-        "description": "提现档位配额ID",
+        "description": "提现确认档位配额ID",
         "type": "string",
         "default": "30002",
-        "hint": "30002=2元档；默认与发码档位一致"
+        "hint": "30002=2元档，提现确认 getWithdraw 使用；与发码档位 quota_id 解耦"
     },
     "quota_id": {
         "description": "发码配额ID",
         "type": "string",
-        "default": "30002",
-        "hint": "必须与提现档位 kwtxid 一致（30002=2元档）；旧配置的 60004 会自动迁回 30002"
+        "default": "60004",
+        "hint": "60004=盲盒档，只负责下发短信、不校验2元提现名额；旧配置里的 30002 会自动回落 60004，发码失败时自动在两档间回退"
     },
     "send_type": {
         "description": "发码 type 参数",
         "type": "string",
-        "default": "tixian",
-        "hint": "普通提现档位用 tixian（不是 blindBox）"
+        "default": "blindBox",
+        "hint": "quota_id=60004 固定使用 blindBox；自定义其他档位时才用 tixian"
     },
     "retry_on_expired": {
         "description": "验证码提示过期/失效时用同码原样重试",
